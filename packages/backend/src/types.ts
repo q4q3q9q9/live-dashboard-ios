@@ -48,6 +48,7 @@ export interface DeviceState {
   is_online: number;
   extra: string; // JSON string
   match_key?: string; // server-only, never exposed
+  opened_at?: string; // server-only, never exposed
 }
 
 export interface TimelineSegment {

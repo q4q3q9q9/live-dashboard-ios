@@ -236,6 +236,37 @@ export function isSecretApp(appName: string): boolean {
   return secretApps.has(appName.trim().toLowerCase());
 }
 
+// ── SECRET：按原始标识（包名 / bundle id / 进程名）兜底 ──
+//
+// 名称表只能拦住"显示名"。iOS 快捷指令可以直接填 bundle id（com.8bit.bitwarden），
+// 映射表又不可能穷举，于是原样展示 = 泄露。这里把标识按 . - _ 切段，命中关键词
+// 即视为私密。宁可多拦（安全方向），误拦可用自定义映射改名放行。
+const SECRET_ID_TOKENS = new Set([
+  // 密码管理器 / 两步验证
+  "bitwarden", "vaultwarden", "1password", "onepassword", "agilebits",
+  "keepass", "keepassxc", "keepassdx", "keepassium", "strongbox", "lastpass",
+  "enpass", "dashlane", "protonpass", "authy", "aegis", "azureauthenticator",
+  // 银行 / 支付清算（常见包名 / bundle id 片段）
+  "icbc", "abchina", "bankabc", "boc", "bocmbci", "ccb", "cmb", "cmbchina",
+  "bankcomm", "psbc", "spdb", "citicbank", "cmbc", "cib", "cebbank", "hxb",
+  "cgbchina", "unionpay", "webank", "mybank", "ecny",
+  // 券商 / 加密货币
+  "binance", "okx", "okex", "metamask", "imtoken", "futu", "tigerbrokers",
+  "eastmoney", "hexin", "xueqiu",
+]);
+const SECRET_ID_PATTERNS = [/password/, /authenticator/, /^keepass/, /bank(ing)?$/];
+
+export function isSecretIdentifier(appId: string): boolean {
+  if (!appId) return false;
+  const lower = appId.trim().toLowerCase();
+  if (secretApps.has(lower)) return true;
+  // 只有像标识的输入才切段（含 . - _ 且无空白），避免误伤普通显示名
+  if (!/[._-]/.test(lower) || /\s/.test(lower)) return false;
+  return lower
+    .split(/[._-]+/)
+    .some((seg) => SECRET_ID_TOKENS.has(seg) || SECRET_ID_PATTERNS.some((re) => re.test(seg)));
+}
+
 // HIDE — download / cloud / remote / meeting
 registerTier("hide", [
   "qBittorrent", "µTorrent", "BitComet", "迅雷",

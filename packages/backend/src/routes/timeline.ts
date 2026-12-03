@@ -1,9 +1,11 @@
 import {
+  getActivityBefore,
+  getActivityFrom,
   getTimelineByRange,
   getTimelineByRangeAndDevice,
 } from "../db";
 import type { ActivityRecord, TimelineSegment } from "../types";
-import { isConfiguredDeviceId } from "../middleware/auth";
+import { getConfiguredDeviceIds, isConfiguredDeviceId } from "../middleware/auth";
 import { getUtcDayRange, parseTimezoneOffset } from "../services/date-range";
 import { resolveAppMeta } from "../services/app-mapper";
 import { IOS_IDLE_MS, isOfflineMarker } from "../services/ios";
@@ -34,6 +36,9 @@ export function handleTimeline(url: URL): Response {
     return Response.json({ date, segments: [], summary: {} });
   }
 
+  const dayStartMs = new Date(dayRange.start).getTime();
+  const dayEndMs = new Date(dayRange.end).getTime();
+
   let activities = deviceId
     ? (getTimelineByRangeAndDevice.all(
         deviceId,
@@ -41,6 +46,20 @@ export function handleTimeline(url: URL): Response {
         dayRange.end,
       ) as ActivityRecord[])
     : (getTimelineByRange.all(dayRange.start, dayRange.end) as ActivityRecord[]);
+
+  // 跨日会话：当天的事件看不到"昨天的打开"和"明天的关闭"。每台设备再补读
+  // 日界线两侧各一条相邻事件，先按完整会话算段，最后再按当天范围裁剪。
+  // （iOS 一段可长达 IOS_IDLE_MINUTES，23:55 打开、00:05 关闭应两天各记 5 分钟；
+  // 有心跳的平台跨日段本就很短，裁剪后同样更准确。）
+  const deviceIds = deviceId ? [deviceId] : getConfiguredDeviceIds();
+  for (const id of deviceIds) {
+    const prev = getActivityBefore.get(id, dayRange.start) as ActivityRecord | null;
+    const next = getActivityFrom.get(id, dayRange.end) as ActivityRecord | null;
+    if (prev) activities.push(prev);
+    if (next) activities.push(next);
+  }
+  // ISO 字符串（统一 toISOString 生成）按字典序即时间序；sort 稳定
+  activities.sort((x, y) => (x.started_at < y.started_at ? -1 : x.started_at > y.started_at ? 1 : 0));
 
   activities = activities.filter((activity) => isConfiguredDeviceId(activity.device_id));
 
@@ -67,10 +86,16 @@ export function handleTimeline(url: URL): Response {
     nextByDevice.set(activity.device_id, activity.started_at);
   }
 
+  // 先按完整会话算出每段的 [startMs, endMs]，裁剪放到最后
+  interface Span {
+    seg: TimelineSegment;
+    startMs: number;
+    endMs: number;
+  }
   const nowMs = Date.now();
-  const segments: TimelineSegment[] = [];
+  const spans: Span[] = [];
   // iOS：每个设备最后一个输出段，用于合并相邻同应用段（重复的"打开"事件）
-  const lastIosSeg = new Map<string, { seg: TimelineSegment; startMs: number }>();
+  const lastIosSpan = new Map<string, Span>();
   for (let i = 0; i < activities.length; i++) {
     const a = activities[i];
     if (!a) continue;
@@ -107,31 +132,47 @@ export function handleTimeline(url: URL): Response {
       }
     }
 
-    const durationMinutes = Math.max(0, Math.round((endMs - startMs) / 60000));
-
     // iOS：与上一段同应用且首尾相接（中间没有关闭/离线）→ 合并成一段
     if (a.platform === "ios") {
-      const prev = lastIosSeg.get(a.device_id);
+      const prev = lastIosSpan.get(a.device_id);
       if (prev && prev.seg.app_id === a.app_id && prev.seg.ended_at === a.started_at) {
         prev.seg.ended_at = endedAt;
-        prev.seg.duration_minutes = Math.max(0, Math.round((endMs - prev.startMs) / 60000));
+        prev.endMs = endMs;
         continue;
       }
     }
 
-    const segment: TimelineSegment = {
-      app_name: appName,
-      app_id: a.app_id,
-      status_text: statusText,
-      display_title: a.display_title || "",
-      started_at: a.started_at,
-      ended_at: endedAt,
-      duration_minutes: durationMinutes,
-      device_id: a.device_id,
-      device_name: a.device_name,
+    const span: Span = {
+      startMs,
+      endMs,
+      seg: {
+        app_name: appName,
+        app_id: a.app_id,
+        status_text: statusText,
+        display_title: a.display_title || "",
+        started_at: a.started_at,
+        ended_at: endedAt,
+        duration_minutes: 0,
+        device_id: a.device_id,
+        device_name: a.device_name,
+      },
     };
-    segments.push(segment);
-    if (a.platform === "ios") lastIosSeg.set(a.device_id, { seg: segment, startMs });
+    spans.push(span);
+    if (a.platform === "ios") lastIosSpan.set(a.device_id, span);
+  }
+
+  // 按当天 [dayStart, dayEnd) 裁剪：完全落在当天之外的段丢弃，
+  // 跨界的段把起止截到日界线上，时长按截后的区间计算。
+  const segments: TimelineSegment[] = [];
+  for (const { seg, startMs, endMs } of spans) {
+    if (startMs >= dayEndMs) continue; // 明天的段（补读的相邻事件）
+    if (startMs < dayStartMs && endMs <= dayStartMs) continue; // 昨天就结束了
+    const clipStart = Math.max(startMs, dayStartMs);
+    const clipEnd = Math.min(endMs, dayEndMs);
+    if (clipStart !== startMs) seg.started_at = new Date(clipStart).toISOString();
+    if (clipEnd !== endMs) seg.ended_at = new Date(clipEnd).toISOString();
+    seg.duration_minutes = Math.max(0, Math.round((clipEnd - clipStart) / 60000));
+    segments.push(seg);
   }
 
   // Build summary: total minutes per app per device

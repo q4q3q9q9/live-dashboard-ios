@@ -9,6 +9,7 @@ import {
   hmacTitle,
   getDeviceState,
   setDeviceOffline,
+  db,
 } from "../db";
 import { OFFLINE_MARKER_APP_ID } from "../services/ios";
 import type { DeviceState } from "../types";
@@ -100,8 +101,17 @@ export async function handleReport(req: Request): Promise<Response> {
   // 只有设备当前应用正是被关闭的那个时才生效：切 App 时 A 的"关闭"和 B 的
   // "打开"两条自动化先后顺序不保证，A 的关闭晚到不能把 B 打成离线。
   // app_id 传 "*" 则无条件离线（锁屏/睡眠专注模式等场景）。
+  //
+  // 乱序保护：同一 App 快速"关闭→重开"时两次会话 match_key 相同，迟到的旧关闭
+  // 仅靠应用身份分不出来。用事件时间判断——早于当前会话 opened_at 的关闭
+  // 属于上一个会话，忽略。需要快捷指令传 timestamp（ISO 8601）才可靠；
+  // 不传则按服务器收到时间，乱序时无法纠正。
+  const eventMs = new Date(startedAt).getTime();
+  const state = getDeviceState.get(device.device_id) as DeviceState | null;
+  const openedMs = state?.opened_at ? new Date(state.opened_at).getTime() : NaN;
+  const isStale = Number.isFinite(openedMs) && eventMs < openedMs;
+
   if (body.offline === true) {
-    const state = getDeviceState.get(device.device_id) as DeviceState | null;
     let matches = appId === "*";
     if (!matches && state) {
       if (state.match_key) {
@@ -114,34 +124,31 @@ export async function handleReport(req: Request): Promise<Response> {
           state.app_id.toLowerCase() === effectiveAppId.toLowerCase();
       }
     }
-    if (!state || !state.is_online || !matches) {
+    if (!state || !state.is_online || !matches || isStale) {
       return Response.json({ ok: true, ignored: true });
     }
     const now = new Date().toISOString();
     try {
-      // 离线标记写进 activities，让时间线上一段在此处结束；对外接口会过滤掉它
-      insertActivity.run(
-        device.device_id,
-        device.device_name,
-        device.platform,
-        OFFLINE_MARKER_APP_ID,
-        "",
-        "",
-        "",
-        `offline:${now}`, // 唯一值：避开 10 秒去重窗口，连续两次离线都要能封口
-        Math.floor(Date.now() / 10000),
-        startedAt
-      );
-    } catch (e: any) {
-      if (!e.message?.includes("UNIQUE constraint")) {
-        console.error("[report] Offline marker insert error:", e.message);
-      }
-    }
-    try {
-      setDeviceOffline.run(now, device.device_id);
+      // 离线标记（给时间线上一段封口）与设备状态必须一起成功或一起失败：
+      // 否则状态已离线而标记丢失，重试会被当成 ignored，会话被算成整段超时。
+      db.transaction(() => {
+        insertActivity.run(
+          device.device_id,
+          device.device_name,
+          device.platform,
+          OFFLINE_MARKER_APP_ID,
+          "",
+          "",
+          "",
+          `offline:${crypto.randomUUID()}`, // 唯一值：避开 10 秒去重窗口
+          Math.floor(Date.now() / 10000),
+          startedAt
+        );
+        setDeviceOffline.run(now, device.device_id);
+      })();
     } catch (e: any) {
       console.error("[report] Offline update error:", e.message);
-      return Response.json({ error: "Internal error" }, { status: 500 });
+      return retryableError();
     }
     return Response.json({ ok: true, offline: true });
   }
@@ -182,20 +189,51 @@ export async function handleReport(req: Request): Promise<Response> {
     extraJson = JSON.stringify(extra);
   }
 
+  const activityArgs = [
+    device.device_id,
+    device.device_name,
+    device.platform,
+    effectiveAppId,
+    appName,
+    "", // window_title: always empty for privacy
+    displayTitle,
+    titleHash,
+    timeBucket,
+    startedAt,
+  ] as const;
+  const stateArgs = [
+    device.device_id,
+    device.device_name,
+    device.platform,
+    effectiveAppId,
+    appName,
+    "", // window_title: always empty for privacy
+    displayTitle,
+    new Date().toISOString(),
+    extraJson,
+    matchKey,
+    startedAt, // opened_at
+  ] as const;
+
+  if (device.platform === "ios") {
+    // iOS 每条上报都是会话边界，活动记录与设备状态必须一致：放进同一事务，
+    // 失败整体回滚并让快捷指令重试。
+    // 乱序到达的旧"打开"（早于当前会话）只补进历史，不覆盖当前状态。
+    try {
+      db.transaction(() => {
+        insertActivity.run(...activityArgs);
+        if (!isStale) upsertDeviceState.run(...stateArgs);
+      })();
+    } catch (e: any) {
+      console.error("[report] iOS report error:", e.message);
+      return retryableError();
+    }
+    return Response.json(isStale ? { ok: true, stale: true } : { ok: true });
+  }
+
   // Insert activity — window_title is NEVER stored (privacy: empty string)
   try {
-    insertActivity.run(
-      device.device_id,
-      device.device_name,
-      device.platform,
-      effectiveAppId,
-      appName,
-      "",           // window_title: always empty for privacy
-      displayTitle,
-      titleHash,
-      timeBucket,
-      startedAt
-    );
+    insertActivity.run(...activityArgs);
   } catch (e: any) {
     // Log but don't expose internals
     if (!e.message?.includes("UNIQUE constraint")) {
@@ -205,22 +243,19 @@ export async function handleReport(req: Request): Promise<Response> {
 
   // Always update device state (even if activity was deduped)
   try {
-    upsertDeviceState.run(
-      device.device_id,
-      device.device_name,
-      device.platform,
-      effectiveAppId,
-      appName,
-      "",           // window_title: always empty for privacy
-      displayTitle,
-      new Date().toISOString(),
-      extraJson,
-      matchKey
-    );
+    upsertDeviceState.run(...stateArgs);
   } catch (e: any) {
     console.error("[report] Device state update error:", e.message);
     return Response.json({ error: "Internal error" }, { status: 500 });
   }
 
   return Response.json({ ok: true });
+}
+
+// 可重试错误：503 + Retry-After，快捷指令/客户端据此重发
+function retryableError(): Response {
+  return Response.json(
+    { error: "Temporarily unavailable", retryable: true },
+    { status: 503, headers: { "Retry-After": "2" } }
+  );
 }

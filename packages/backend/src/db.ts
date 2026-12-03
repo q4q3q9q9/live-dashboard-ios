@@ -94,6 +94,12 @@ if (!columnExists("device_states", "match_key")) {
   db.run("ALTER TABLE device_states ADD COLUMN match_key TEXT DEFAULT ''");
 }
 
+// device_states.opened_at — 当前会话"打开"事件的事件时间（客户端 timestamp 优先）。
+// 用来丢弃乱序到达的旧事件：早于它的关闭 / 打开都属于上一个会话。
+if (!columnExists("device_states", "opened_at")) {
+  db.run("ALTER TABLE device_states ADD COLUMN opened_at TEXT DEFAULT ''");
+}
+
 // ── Health records table ──
 
 db.run(`
@@ -164,8 +170,8 @@ export const insertActivity = db.prepare(`
 `);
 
 export const upsertDeviceState = db.prepare(`
-  INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title, display_title, last_seen_at, extra, match_key, is_online)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title, display_title, last_seen_at, extra, match_key, opened_at, is_online)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   ON CONFLICT(device_id) DO UPDATE SET
     device_name = excluded.device_name,
     platform = excluded.platform,
@@ -176,6 +182,7 @@ export const upsertDeviceState = db.prepare(`
     last_seen_at = excluded.last_seen_at,
     extra = excluded.extra,
     match_key = excluded.match_key,
+    opened_at = excluded.opened_at,
     is_online = 1
 `);
 
@@ -200,6 +207,17 @@ export const getTimelineByRangeAndDevice = db.prepare(`
 `);
 
 // 参数：iOS 超时分钟数。iOS 只有事件触发上报、没有心跳，不能用 1 分钟超时。
+// 时间线跨日：某设备在日界线之前的最后一条 / 之后的第一条事件
+export const getActivityBefore = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at < ?
+  ORDER BY started_at DESC LIMIT 1
+`);
+
+export const getActivityFrom = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at >= ?
+  ORDER BY started_at ASC LIMIT 1
+`);
+
 export const markOfflineDevices = db.prepare(`
   UPDATE device_states SET is_online = 0
   WHERE is_online = 1

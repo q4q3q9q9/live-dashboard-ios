@@ -1,7 +1,7 @@
 import appNamesData from "../data/app-names.json";
 import { appOverrides } from "../data/app-overrides";
 import { getCustomOverride, getCustomStatusText } from "./custom-mappings";
-import { isSecretApp, SECRET_APP_NAME } from "./privacy-tiers";
+import { isSecretApp, isSecretIdentifier, SECRET_APP_NAME } from "./privacy-tiers";
 import { DEFAULT_STATUS_TEXT, getStatusText } from "./status-text";
 
 // Build case-insensitive lookup maps
@@ -187,7 +187,14 @@ export function resolveAppMeta(appId: string, platform: string, fallbackLabel?: 
   const baseAppName = resolveBaseAppName(appId, platform, label);
   const appName = custom?.name ?? override?.name ?? baseAppName;
 
-  if (isSecretApp(appName) || isSecretApp(baseAppName) || (label && isSecretApp(label))) {
+  // 自定义映射显式改名的应用尊重部署者选择（见 privacy-tiers 注释），
+  // 否则还要按原始标识兜底：bundle id / 包名直接上报时显示名就是标识本身
+  if (
+    isSecretApp(appName) ||
+    isSecretApp(baseAppName) ||
+    (label && isSecretApp(label)) ||
+    (!custom?.name && isSecretIdentifier(appId))
+  ) {
     return { appName: SECRET_APP_NAME, statusText: getStatusText(SECRET_APP_NAME) };
   }
 
