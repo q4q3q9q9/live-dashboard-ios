@@ -21,6 +21,42 @@ const ALLOWED_QUERY_KEYS: Record<ProxyEndpoint, string[]> = {
 };
 
 const MAX_UPSTREAM_BYTES = 1_048_576;
+const MAX_REDIRECTS = 3;
+
+/**
+ * 手动跟随重定向，只允许停留在配置的同一主机名上（典型场景：好友面板填的
+ * http:// 被 Caddy 301 到 https://）。跨主机的跳转一律拒绝——上游不受本机
+ * 控制，一个 302 就能把请求引向内网地址（NAS 管理页、路由器等）再原样转发。
+ * 返回 null 表示被拒绝的重定向。
+ */
+async function fetchSameHost(targetUrl: string): Promise<Response | null> {
+  const host = new URL(targetUrl).hostname;
+  let url = targetUrl;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    const res = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(6000),
+      redirect: "manual",
+    });
+    if (res.status < 300 || res.status >= 400) return res;
+
+    await res.body?.cancel();
+    const location = res.headers.get("location");
+    if (!location) return null;
+    let next: URL;
+    try {
+      next = new URL(location, url);
+    } catch {
+      return null;
+    }
+    if (next.hostname !== host || (next.protocol !== "https:" && next.protocol !== "http:")) {
+      return null;
+    }
+    url = next.toString();
+  }
+  return null;
+}
 
 /**
  * 边读边计数，超过上限立即中止。先读完再判断大小会让恶意/故障上游
@@ -92,19 +128,8 @@ export async function handleProxy(url: URL): Promise<Response> {
   const targetUrl = buildTargetUrl(baseUrl, endpoint, url);
 
   try {
-    const upstream = await fetch(targetUrl, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-      },
-      signal: AbortSignal.timeout(6000),
-      // 不跟随重定向：上游（好友面板，不受本机控制）一个 302 就能把请求
-      // 引向内网地址（NAS 管理页、路由器等），再把内容原样转发给访客。
-      redirect: "manual",
-    });
-
-    if (upstream.status >= 300 && upstream.status < 400) {
-      await upstream.body?.cancel();
+    const upstream = await fetchSameHost(targetUrl);
+    if (!upstream) {
       return Response.json({ error: "Upstream redirect not allowed" }, { status: 502 });
     }
 

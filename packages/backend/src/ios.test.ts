@@ -311,7 +311,12 @@ describe("多面板代理", () => {
       fetch(req) {
         const path = new URL(req.url).pathname;
         if (path === "/api/current") {
-          return Response.redirect(`http://127.0.0.1:${internal.port}/admin`, 302);
+          // 跨主机跳转（127.0.0.1 → localhost 视为不同主机名）
+          return Response.redirect(`http://localhost:${internal.port}/admin`, 302);
+        }
+        if (path === "/api/health-data") {
+          // 同主机跳转（模拟 http→https 升级这类），应被跟随
+          return Response.redirect(`http://127.0.0.1:${upstream.port}/api/timeline`, 301);
         }
         if (path === "/api/config") {
           // 无 content-length 的流式大响应
@@ -338,7 +343,13 @@ describe("多面板代理", () => {
   const proxy = (endpoint: string) =>
     handleProxy(new URL(`http://local/api/proxy?dashboard_id=friend&endpoint=${endpoint}`));
 
-  test("不跟随上游重定向", async () => {
+  test("跟随同主机重定向（好友面板 http→https 升级）", async () => {
+    const res = await proxy("health-data");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
+  });
+
+  test("不跟随跨主机重定向", async () => {
     const res = await proxy("current");
     expect(res.status).toBe(502);
     expect(internalHit).toBe(false);
