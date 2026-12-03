@@ -21,7 +21,8 @@ for (const [key, value] of Object.entries(process.env)) {
         (platform === "windows" ||
           platform === "android" ||
           platform === "macos" ||
-          platform === "linux")
+          platform === "linux" ||
+          platform === "ios")
       ) {
         tokenMap.set(token, { device_id, device_name, platform });
         configuredDeviceIds.add(device_id);

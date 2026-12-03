@@ -1,13 +1,15 @@
 export interface DeviceInfo {
   device_id: string;
   device_name: string;
-  platform: "windows" | "android" | "macos" | "linux";
+  platform: "windows" | "android" | "macos" | "linux" | "ios";
 }
 
 export interface ReportPayload {
   app_id: string;
   window_title?: string;
   timestamp?: string;
+  /** 显式离线：仅当设备当前应用就是 app_id 时生效（iOS「App 已关闭」自动化用） */
+  offline?: boolean;
   extra?: {
     battery_percent?: number;
     battery_charging?: boolean;

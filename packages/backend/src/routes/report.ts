@@ -2,7 +2,16 @@ import { authenticateToken } from "../middleware/auth";
 import { resolveAppMeta, resolveHostAppLabel } from "../services/app-mapper";
 import { isNSFW } from "../services/nsfw-filter";
 import { isSecretApp, processDisplayTitle, SECRET_APP_NAME } from "../services/privacy-tiers";
-import { canReportActivity, insertActivity, upsertDeviceState, hmacTitle } from "../db";
+import {
+  canReportActivity,
+  insertActivity,
+  upsertDeviceState,
+  hmacTitle,
+  getDeviceState,
+  setDeviceOffline,
+} from "../db";
+import { OFFLINE_MARKER_APP_ID } from "../services/ios";
+import type { DeviceState } from "../types";
 
 const MAX_TITLE_LENGTH = 256;
 
@@ -81,6 +90,47 @@ export async function handleReport(req: Request): Promise<Response> {
     effectiveAppId = "private";
     appName = SECRET_APP_NAME;
     windowTitle = "";
+  }
+
+  // 显式离线（iOS「App 已关闭」自动化）。
+  // 只有设备当前应用正是被关闭的那个时才生效：切 App 时 A 的"关闭"和 B 的
+  // "打开"两条自动化先后顺序不保证，A 的关闭晚到不能把 B 打成离线。
+  // app_id 传 "*" 则无条件离线（锁屏/睡眠专注模式等场景）。
+  if (body.offline === true) {
+    const state = getDeviceState.get(device.device_id) as DeviceState | null;
+    const matches =
+      appId === "*" ||
+      (!!state && state.app_id.toLowerCase() === effectiveAppId.toLowerCase());
+    if (!state || !state.is_online || !matches) {
+      return Response.json({ ok: true, ignored: true });
+    }
+    const now = new Date().toISOString();
+    try {
+      // 离线标记写进 activities，让时间线上一段在此处结束；对外接口会过滤掉它
+      insertActivity.run(
+        device.device_id,
+        device.device_name,
+        device.platform,
+        OFFLINE_MARKER_APP_ID,
+        "",
+        "",
+        "",
+        `offline:${now}`, // 唯一值：避开 10 秒去重窗口，连续两次离线都要能封口
+        Math.floor(Date.now() / 10000),
+        startedAt
+      );
+    } catch (e: any) {
+      if (!e.message?.includes("UNIQUE constraint")) {
+        console.error("[report] Offline marker insert error:", e.message);
+      }
+    }
+    try {
+      setDeviceOffline.run(now, device.device_id);
+    } catch (e: any) {
+      console.error("[report] Offline update error:", e.message);
+      return Response.json({ error: "Internal error" }, { status: 500 });
+    }
+    return Response.json({ ok: true, offline: true });
   }
 
   // Privacy: generate display_title (safe for public), then discard raw window_title

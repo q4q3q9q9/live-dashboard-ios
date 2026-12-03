@@ -25,14 +25,15 @@ for (const [key, value] of Object.entries(appNamesData.linux)) {
   linuxMap.set(key.toLowerCase(), value);
 }
 
-type SupportedPlatform = "windows" | "android" | "macos" | "linux";
+type SupportedPlatform = "windows" | "android" | "macos" | "linux" | "ios";
 
 function normalizePlatform(platform: string): SupportedPlatform | null {
   if (
     platform === "windows" ||
     platform === "android" ||
     platform === "macos" ||
-    platform === "linux"
+    platform === "linux" ||
+    platform === "ios"
   ) {
     return platform;
   }
@@ -145,6 +146,13 @@ function resolveBaseAppName(
       ? appId.split(".").pop() ?? appId
       : appId;
     return last.charAt(0).toUpperCase() + last.slice(1);
+  }
+
+  if (platform === "ios") {
+    // iOS 没有 agent，app_id 是快捷指令里手填的文本（通常直接就是中文名，
+    // 也可能是 bundle id）。没有内置映射表：custom-mappings / app_label 优先，
+    // 否则原样展示。
+    return fallbackLabel ?? appId;
   }
 
   // macos: System Events already returns human-readable names (e.g. "Google Chrome").

@@ -6,6 +6,7 @@ import type { ActivityRecord, TimelineSegment } from "../types";
 import { isConfiguredDeviceId } from "../middleware/auth";
 import { getUtcDayRange, parseTimezoneOffset } from "../services/date-range";
 import { resolveAppMeta } from "../services/app-mapper";
+import { IOS_IDLE_MS, isOfflineMarker } from "../services/ios";
 
 export function handleTimeline(url: URL): Response {
   const date = url.searchParams.get("date");
@@ -47,7 +48,13 @@ export function handleTimeline(url: URL): Response {
   // Gap threshold: if time between two consecutive activities exceeds this,
   // the device was likely offline (sleep/shutdown). Agent heartbeats every 60s,
   // so a 2-minute gap means the device went away.
+  // iOS 没有心跳（只在 App 打开/关闭时上报），改用 IOS_IDLE_MINUTES：
+  // 间隔在阈值内视为一直在用，超出则这一段按阈值封顶，与离线判定保持一致。
   const GAP_THRESHOLD_MS = 2 * 60 * 1000;
+  const gapPolicy = (platform: string) =>
+    platform === "ios"
+      ? { threshold: IOS_IDLE_MS, cap: IOS_IDLE_MS }
+      : { threshold: GAP_THRESHOLD_MS, cap: 60_000 };
 
   // Find the next activity for every device in one reverse pass. The former
   // nested forward search was O(n²) for interleaved device timelines.
@@ -64,6 +71,8 @@ export function handleTimeline(url: URL): Response {
   for (let i = 0; i < activities.length; i++) {
     const a = activities[i];
     if (!a) continue;
+    // 离线标记只用来给上一段封口（已通过 nextStartedAt 生效），本身不成段
+    if (isOfflineMarker(a.app_id)) continue;
     const { appName, statusText } = resolveAppMeta(a.app_id, a.platform, a.app_name);
     let endedAt = nextStartedAt[i] ?? null;
 
@@ -76,8 +85,9 @@ export function handleTimeline(url: URL): Response {
     // If the gap to the next activity exceeds the threshold, the device was
     // offline in between. Cap this segment's end to 1 minute after its start
     // (approximate last heartbeat window) instead of spanning the full gap.
-    if (endedAt && endMs - startMs > GAP_THRESHOLD_MS) {
-      endMs = startMs + 60_000;
+    const gap = gapPolicy(a.platform);
+    if (endedAt && endMs - startMs > gap.threshold) {
+      endMs = startMs + gap.cap;
       endedAt = new Date(endMs).toISOString();
     }
 

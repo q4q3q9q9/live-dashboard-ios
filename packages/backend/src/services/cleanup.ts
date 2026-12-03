@@ -1,4 +1,5 @@
 import { cleanupOldActivities, markOfflineDevices } from "../db";
+import { IOS_IDLE_MINUTES } from "./ios";
 
 // Cleanup old activities every hour
 setInterval(() => {
@@ -15,10 +16,12 @@ setInterval(() => {
 // Mark offline devices every 60 seconds
 setInterval(() => {
   try {
-    markOfflineDevices.run();
+    markOfflineDevices.run(IOS_IDLE_MINUTES);
   } catch {
     // silent
   }
 }, 60_000);
 
-console.log("[cleanup] Scheduled: hourly data cleanup + 60s offline check");
+console.log(
+  `[cleanup] Scheduled: hourly data cleanup + 60s offline check (iOS idle ${IOS_IDLE_MINUTES} min)`
+);

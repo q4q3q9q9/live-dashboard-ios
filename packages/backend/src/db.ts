@@ -176,7 +176,7 @@ export const getAllDeviceStates = db.prepare(`
 `);
 
 export const getRecentActivities = db.prepare(`
-  SELECT * FROM activities ORDER BY started_at DESC LIMIT 20
+  SELECT * FROM activities WHERE app_id != '__offline__' ORDER BY started_at DESC LIMIT 20
 `);
 
 export const getTimelineByRange = db.prepare(`
@@ -191,11 +191,24 @@ export const getTimelineByRangeAndDevice = db.prepare(`
   ORDER BY started_at ASC
 `);
 
+// 参数：iOS 超时分钟数。iOS 只有事件触发上报、没有心跳，不能用 1 分钟超时。
 export const markOfflineDevices = db.prepare(`
   UPDATE device_states SET is_online = 0
   WHERE is_online = 1
   AND (last_seen_at IS NULL OR last_seen_at = '' OR datetime(last_seen_at) IS NULL
-       OR datetime(last_seen_at) < datetime('now', '-1 minute'))
+       OR datetime(last_seen_at) < datetime(
+            'now',
+            CASE WHEN platform = 'ios' THEN '-' || ? || ' minutes' ELSE '-1 minute' END
+          ))
+`);
+
+export const getDeviceState = db.prepare(`
+  SELECT * FROM device_states WHERE device_id = ?
+`);
+
+// 显式离线：保留当前应用信息，只翻转在线状态并刷新 last_seen_at
+export const setDeviceOffline = db.prepare(`
+  UPDATE device_states SET is_online = 0, last_seen_at = ? WHERE device_id = ?
 `);
 
 export const cleanupOldActivities = db.prepare(`

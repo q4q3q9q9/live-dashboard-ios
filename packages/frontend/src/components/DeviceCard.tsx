@@ -5,6 +5,7 @@ const platformIcons: Record<string, string> = {
   android: "\u{1F4F1}",
   macos: "\u{1F4BB}",
   linux: "\u{1F427}",
+  ios: "\u{1F34E}",
 };
 
 function timeAgo(isoStr: string): string {

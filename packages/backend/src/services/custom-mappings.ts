@@ -16,6 +16,7 @@
  *   "android": { "com.foo.bar":  { "name": "某应用" } },
  *   "macos":   { "SomeApp":      { "statusText": "正在忙喵~" } },
  *   "linux":   { "someapp":      { "name": "某应用" } },
+ *   "ios":     { "原神":         { "statusText": "正在提瓦特冒险喵~" } },
  *   "statusTexts": { "某应用": "正在搞事情喵~" }
  * }
  *
@@ -35,7 +36,7 @@ const MAX_KEY_LENGTH = 160;
 const MAX_NAME_LENGTH = 64;
 const MAX_STATUS_TEXT_LENGTH = 128;
 
-const PLATFORMS = ["windows", "android", "macos", "linux"] as const;
+const PLATFORMS = ["windows", "android", "macos", "linux", "ios"] as const;
 type Platform = (typeof PLATFORMS)[number];
 
 const customByPlatform: Record<Platform, Map<string, CustomOverrideEntry>> = {
@@ -43,6 +44,7 @@ const customByPlatform: Record<Platform, Map<string, CustomOverrideEntry>> = {
   android: new Map(),
   macos: new Map(),
   linux: new Map(),
+  ios: new Map(),
 };
 const customStatusTexts = new Map<string, string>();
 

@@ -15,6 +15,7 @@ services:
       - SITE_DESC=${SITE_DESC}
       - SITE_FAVICON=${SITE_FAVICON}
       - EXTERNAL_DASHBOARDS=${EXTERNAL_DASHBOARDS:-}
+      - IOS_IDLE_MINUTES=${IOS_IDLE_MINUTES:-30}
     volumes:
       - dashboard_data:/data
     networks:

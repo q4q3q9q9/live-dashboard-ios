@@ -10,6 +10,7 @@ export const appOverrides: {
   android: PlatformOverrides;
   macos: PlatformOverrides;
   linux: PlatformOverrides;
+  ios: PlatformOverrides;
 } = {
   windows: {
     // Example:
@@ -37,6 +38,14 @@ export const appOverrides: {
     // "org.mozilla.firefox": {
     //   name: "Firefox",
     //   statusText: "正在Firefox冲浪喵~",
+    // },
+  },
+  ios: {
+    // iOS 的 app_id 由快捷指令自行填写，可以是中文名，也可以是 bundle id
+    // Example:
+    // "com.mihoyo.hkrpg": {
+    //   name: "崩坏：星穹铁道",
+    //   statusText: "正在开拓喵~",
     // },
   },
 };

@@ -71,7 +71,7 @@ docker compose up -d
 | 变量 | 必填 | 格式 / 说明 |
 |------|------|------------|
 | `HASH_SECRET` | **是** | 任意长随机串（`openssl rand -hex 32`）。窗口标题永不明文落库，只存 HMAC 哈希，靠它。**没设它容器会立即退出**（日志有 `FATAL: HASH_SECRET not set`） |
-| `DEVICE_TOKEN_1`…`DEVICE_TOKEN_N` | 至少一个 | 四段冒号格式 `token:device_id:显示名:platform`。platform 只能是 `windows` / `android` / `macos` 之一，写错整条静默失效。显示名里可以含冒号，token 和 device_id 里不行 |
+| `DEVICE_TOKEN_1`…`DEVICE_TOKEN_N` | 至少一个 | 四段冒号格式 `token:device_id:显示名:platform`。platform 只能是 `windows` / `android` / `macos` / `linux` / `ios` 之一，写错整条静默失效。显示名里可以含冒号，token 和 device_id 里不行 |
 | `DISPLAY_NAME` | 否 | 页面里的名字，默认 `Monika` |
 | `SITE_TITLE` | 否 | 浏览器标签页 / 分享卡片标题，默认 `{DISPLAY_NAME} Now` |
 | `SITE_DESC` | 否 | meta description。**是 `SITE_DESC` 不是 `SITE_DESCRIPTION`** |
@@ -120,7 +120,7 @@ curl -s http://localhost:3000/api/current | grep is_online   # 对应设备 is_o
 | 症状 | 诊断 | 原因与修法 |
 |------|------|-----------|
 | 容器启动后立即退出 | `docker logs` 见 `FATAL: HASH_SECRET not set` | 没设 `HASH_SECRET`。生成一个传进去 |
-| 日志显示 `Loaded 0 device token(s)` | 检查 token 格式 | 四段冒号格式不对，或 platform 拼错（只认 `windows`/`android`/`macos`），或 compose 没透传该变量 |
+| 日志显示 `Loaded 0 device token(s)` | 检查 token 格式 | 四段冒号格式不对，或 platform 拼错（只认 `windows`/`android`/`macos`/`linux`/`ios`），或 compose 没透传该变量 |
 | Agent 报 401 / 面板永远离线 | 用 `curl -H "Authorization: Bearer <token>" -X POST 服务器/api/report -d '{"app_id":"test.exe","window_title":"t","timestamp":"2026-01-01T00:00:00Z"}' -H "Content-Type: application/json"` 直接测 | Agent 填的 token 和服务端第一段不一致；或 Agent 填了整条四段串（只该填第一段） |
 | 两台设备挤在同一张卡片、状态互相覆盖 | 查 `.env` | 两台设备共用了一个 token。每台设备独立一条 `DEVICE_TOKEN_N`（issue #24） |
 | 设置了 `SITE_TITLE` 等但页面/分享卡片没变 | `docker exec live-dashboard env \| grep SITE_` | ①变量根本没进容器（compose 没透传）②镜像太旧：`docker compose pull && docker compose up -d --force-recreate`（issue #20，线上验证过代码本身没问题） |
