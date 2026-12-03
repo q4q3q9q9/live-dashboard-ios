@@ -87,6 +87,13 @@ if (!columnExists("device_states", "extra")) {
   db.run("ALTER TABLE device_states ADD COLUMN extra TEXT DEFAULT '{}'");
 }
 
+// device_states.match_key — 仅服务端使用的应用身份（原始 app_id 的 HMAC）。
+// 私密应用对外统一匿名成 "private"，关闭事件匹配不能靠 app_id，只能靠它。
+// 不出现在任何对外接口里（current.ts 会剥掉）。
+if (!columnExists("device_states", "match_key")) {
+  db.run("ALTER TABLE device_states ADD COLUMN match_key TEXT DEFAULT ''");
+}
+
 // ── Health records table ──
 
 db.run(`
@@ -157,8 +164,8 @@ export const insertActivity = db.prepare(`
 `);
 
 export const upsertDeviceState = db.prepare(`
-  INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title, display_title, last_seen_at, extra, is_online)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title, display_title, last_seen_at, extra, match_key, is_online)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   ON CONFLICT(device_id) DO UPDATE SET
     device_name = excluded.device_name,
     platform = excluded.platform,
@@ -168,6 +175,7 @@ export const upsertDeviceState = db.prepare(`
     display_title = excluded.display_title,
     last_seen_at = excluded.last_seen_at,
     extra = excluded.extra,
+    match_key = excluded.match_key,
     is_online = 1
 `);
 

@@ -9,6 +9,11 @@ services:
       - DB_PATH=/data/live-dashboard.db
       - DEVICE_TOKEN_1=${DEVICE_TOKEN_1}
       - DEVICE_TOKEN_2=${DEVICE_TOKEN_2}
+      # 额外设备（如 iOS / iPadOS）：未设置时为空串，后端会跳过
+      - DEVICE_TOKEN_3=${DEVICE_TOKEN_3:-}
+      - DEVICE_TOKEN_4=${DEVICE_TOKEN_4:-}
+      - DEVICE_TOKEN_5=${DEVICE_TOKEN_5:-}
+      - DEVICE_TOKEN_6=${DEVICE_TOKEN_6:-}
       - HASH_SECRET=${HASH_SECRET}
       - DISPLAY_NAME=${DISPLAY_NAME}
       - SITE_TITLE=${SITE_TITLE}

@@ -92,15 +92,28 @@ export async function handleReport(req: Request): Promise<Response> {
     windowTitle = "";
   }
 
+  // 服务端内部的应用身份：取匿名化之前的原始 app_id 做 HMAC。
+  // 两个私密应用对外都是 "private"，靠它才能区分"关闭的是不是当前这个"。
+  const matchKey = hmacTitle(`app:${appId.toLowerCase()}`);
+
   // 显式离线（iOS「App 已关闭」自动化）。
   // 只有设备当前应用正是被关闭的那个时才生效：切 App 时 A 的"关闭"和 B 的
   // "打开"两条自动化先后顺序不保证，A 的关闭晚到不能把 B 打成离线。
   // app_id 传 "*" 则无条件离线（锁屏/睡眠专注模式等场景）。
   if (body.offline === true) {
     const state = getDeviceState.get(device.device_id) as DeviceState | null;
-    const matches =
-      appId === "*" ||
-      (!!state && state.app_id.toLowerCase() === effectiveAppId.toLowerCase());
+    let matches = appId === "*";
+    if (!matches && state) {
+      if (state.match_key) {
+        matches = state.match_key === matchKey;
+      } else {
+        // 升级前写入的旧状态没有 match_key：退回比较 app_id，
+        // 但 "private" 无法区分具体应用，宁可忽略也不误判离线
+        matches =
+          effectiveAppId !== "private" &&
+          state.app_id.toLowerCase() === effectiveAppId.toLowerCase();
+      }
+    }
     if (!state || !state.is_online || !matches) {
       return Response.json({ ok: true, ignored: true });
     }
@@ -137,8 +150,14 @@ export async function handleReport(req: Request): Promise<Response> {
   const displayTitle = processDisplayTitle(appName, windowTitle);
 
   // Dedup: HMAC hash of the original title (keyed, not reversible)
+  // iOS 例外：每次上报都是一个真实的会话边界（App 打开），不是心跳，
+  // 不能被 10 秒窗口去重吞掉（打开→关闭→重开会丢整段）。给唯一 hash，
+  // 重复的打开事件由时间线合并相邻同应用段来消化。
   const timeBucket = Math.floor(Date.now() / 10000);
-  const titleHash = hmacTitle(windowTitle.toLowerCase().trim());
+  const titleHash =
+    device.platform === "ios"
+      ? `ios:${crypto.randomUUID()}`
+      : hmacTitle(windowTitle.toLowerCase().trim());
 
   // Parse extra (battery, etc.) — whitelist fields first, then serialize
   let extraJson = "{}";
@@ -195,7 +214,8 @@ export async function handleReport(req: Request): Promise<Response> {
       "",           // window_title: always empty for privacy
       displayTitle,
       new Date().toISOString(),
-      extraJson
+      extraJson,
+      matchKey
     );
   } catch (e: any) {
     console.error("[report] Device state update error:", e.message);

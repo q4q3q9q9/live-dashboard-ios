@@ -6,7 +6,7 @@ import { isConfiguredDeviceId } from "../middleware/auth";
 
 // Prepare records for public API: strip window_title, parse extra JSON
 function preparePublicDevices(devices: DeviceState[]) {
-  return devices.map(({ window_title, extra, ...rest }) => {
+  return devices.map(({ window_title, extra, match_key, ...rest }) => {
     let parsedExtra: Record<string, unknown> = {};
     try {
       parsedExtra = extra ? JSON.parse(extra) : {};

@@ -67,7 +67,10 @@ export function handleTimeline(url: URL): Response {
     nextByDevice.set(activity.device_id, activity.started_at);
   }
 
+  const nowMs = Date.now();
   const segments: TimelineSegment[] = [];
+  // iOS：每个设备最后一个输出段，用于合并相邻同应用段（重复的"打开"事件）
+  const lastIosSeg = new Map<string, { seg: TimelineSegment; startMs: number }>();
   for (let i = 0; i < activities.length; i++) {
     const a = activities[i];
     if (!a) continue;
@@ -91,9 +94,32 @@ export function handleTimeline(url: URL): Response {
       endedAt = new Date(endMs).toISOString();
     }
 
+    // iOS 的最后一段（之后再没有任何事件）：没收到关闭事件，就按超时点结算；
+    // 还没到超时点则视为进行中（ended_at=null），时长算到现在。
+    // 其他平台有心跳，最后一段天然很短，保持原逻辑。
+    if (!endedAt && a.platform === "ios") {
+      const idleEnd = startMs + IOS_IDLE_MS;
+      if (nowMs >= idleEnd) {
+        endMs = idleEnd;
+        endedAt = new Date(endMs).toISOString();
+      } else {
+        endMs = Math.max(startMs, nowMs);
+      }
+    }
+
     const durationMinutes = Math.max(0, Math.round((endMs - startMs) / 60000));
 
-    segments.push({
+    // iOS：与上一段同应用且首尾相接（中间没有关闭/离线）→ 合并成一段
+    if (a.platform === "ios") {
+      const prev = lastIosSeg.get(a.device_id);
+      if (prev && prev.seg.app_id === a.app_id && prev.seg.ended_at === a.started_at) {
+        prev.seg.ended_at = endedAt;
+        prev.seg.duration_minutes = Math.max(0, Math.round((endMs - prev.startMs) / 60000));
+        continue;
+      }
+    }
+
+    const segment: TimelineSegment = {
       app_name: appName,
       app_id: a.app_id,
       status_text: statusText,
@@ -103,7 +129,9 @@ export function handleTimeline(url: URL): Response {
       duration_minutes: durationMinutes,
       device_id: a.device_id,
       device_name: a.device_name,
-    });
+    };
+    segments.push(segment);
+    if (a.platform === "ios") lastIosSeg.set(a.device_id, { seg: segment, startMs });
   }
 
   // Build summary: total minutes per app per device

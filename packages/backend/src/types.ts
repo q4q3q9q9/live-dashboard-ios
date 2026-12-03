@@ -47,6 +47,7 @@ export interface DeviceState {
   last_seen_at: string;
   is_online: number;
   extra: string; // JSON string
+  match_key?: string; // server-only, never exposed
 }
 
 export interface TimelineSegment {

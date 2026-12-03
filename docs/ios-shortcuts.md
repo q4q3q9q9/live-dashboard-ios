@@ -15,8 +15,8 @@ DEVICE_TOKEN_4=随机token4:my-ipad:我的iPad:ios
 IOS_IDLE_MINUTES=30
 ```
 
-> 自己的 `docker-compose.yml` 也要把 `DEVICE_TOKEN_3`、`DEVICE_TOKEN_4`、`IOS_IDLE_MINUTES` 透传进容器，
-> 否则日志会显示 token 数量不对。官方镜像不包含本改动，需要用本仓库 `docker compose build`。
+> 仓库自带的 compose 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6` 和 `IOS_IDLE_MINUTES`；
+> 如果用的是自己写的 compose，记得同样透传。官方镜像不包含本改动，需要用本仓库 `docker compose build`。
 
 ### iOS 设备的行为差异
 
@@ -24,7 +24,8 @@ IOS_IDLE_MINUTES=30
 |---|---|---|
 | 上报方式 | agent 每 60 秒心跳 | App 打开/关闭时触发 |
 | 离线判定 | 1 分钟无上报 | `IOS_IDLE_MINUTES` 无上报，或收到匹配的离线上报 |
-| 时间线 | 间隔 > 2 分钟视为离开，该段记 1 分钟 | 间隔 ≤ `IOS_IDLE_MINUTES` 整段计入；超出则按该值封顶 |
+| 时间线 | 间隔 > 2 分钟视为离开，该段记 1 分钟 | 间隔 ≤ `IOS_IDLE_MINUTES` 整段计入；超出、或之后再无事件，则按该值封顶 |
+| 去重 | 10 秒窗口去重 | 不去重（每次打开都是会话边界），相邻同应用段合并 |
 
 ## 2. 上报接口
 
