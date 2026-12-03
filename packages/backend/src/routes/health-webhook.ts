@@ -35,10 +35,15 @@ import { canReportHealth, db } from "../db";
 
 const MAX_RECORDS = 2000;
 
+// 冲突时更新（与 /api/health-data 一致）：Health Auto Export 会按小时/天聚合，
+// 同一时段随同步反复重发且数值变大，DO NOTHING 会让库里永远停在第一次的旧值。
 const insertHealthRecord = db.prepare(`
   INSERT INTO health_records (device_id, type, value, unit, recorded_at, end_time)
   VALUES (?, ?, ?, ?, ?, ?)
-  ON CONFLICT(device_id, type, recorded_at, end_time) DO NOTHING
+  ON CONFLICT(device_id, type, recorded_at, end_time) DO UPDATE SET
+    value = excluded.value,
+    unit = excluded.unit
+  WHERE value IS NOT excluded.value OR unit IS NOT excluded.unit
 `);
 
 const insertMany = db.transaction((records: { deviceId: string; type: string; value: number; unit: string; recordedAt: string; endTime: string }[]) => {
@@ -96,7 +101,7 @@ export async function handleHealthWebhook(req: Request): Promise<Response> {
     return Response.json({ error: "Invalid JSON" }, { status: 400 });
   }
 
-  if (typeof body !== "object" || body === null) {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return Response.json({ error: "Invalid payload" }, { status: 400 });
   }
 

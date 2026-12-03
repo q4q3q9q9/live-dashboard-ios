@@ -2,6 +2,7 @@ import { authenticateToken, isConfiguredDeviceId } from "../middleware/auth";
 import { canReportHealth, db } from "../db";
 import { getUtcDayRange, parseTimezoneOffset } from "../services/date-range";
 import type { HealthRecord } from "../types";
+import { invalidBody, isJsonObject } from "../services/body";
 
 const MAX_RECORDS_PER_REQUEST = 500;
 const VALID_TYPES = new Set([
@@ -55,6 +56,7 @@ export async function handleHealthData(req: Request): Promise<Response> {
   } catch {
     return Response.json({ error: "Invalid JSON" }, { status: 400 });
   }
+  if (!isJsonObject(body)) return invalidBody();
 
   if (!Array.isArray(body.records) || body.records.length === 0) {
     return Response.json({ error: "records array required" }, { status: 400 });
@@ -67,6 +69,7 @@ export async function handleHealthData(req: Request): Promise<Response> {
   const toInsert: { deviceId: string; type: string; value: number; unit: string; recordedAt: string; endTime: string }[] = [];
 
   for (const record of body.records) {
+    if (!isJsonObject(record)) continue;
     if (typeof record.type !== "string" || !VALID_TYPES.has(record.type)) continue;
     if (typeof record.value !== "number" || !Number.isFinite(record.value)) continue;
     if (typeof record.unit !== "string" || record.unit.length > 20) continue;

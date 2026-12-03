@@ -13,6 +13,7 @@ import { handleProxy } from "./routes/proxy";
 import { injectSiteConfig } from "./services/site-config";
 import { cleanupUnconfiguredDeviceData } from "./db";
 import { getConfiguredDeviceIds } from "./middleware/auth";
+import { resolveClientIp } from "./services/client-ip";
 
 // Start scheduled cleanup tasks (import triggers setInterval registration)
 import "./services/cleanup";
@@ -83,11 +84,7 @@ const server = Bun.serve({
       if (pathname === "/api/report" && req.method === "POST") {
         response = await handleReport(req);
       } else if (pathname === "/api/current" && req.method === "GET") {
-        const clientIp =
-          req.headers.get("x-real-ip") ||
-          req.headers.get("cf-connecting-ip") ||
-          server.requestIP(req)?.address ||
-          "";
+        const clientIp = resolveClientIp(req.headers, server.requestIP(req)?.address || "");
         response = handleCurrent(clientIp, req.headers.get("user-agent") || undefined);
       } else if (pathname === "/api/timeline" && req.method === "GET") {
         response = handleTimeline(url);

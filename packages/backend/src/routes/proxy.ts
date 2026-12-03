@@ -20,6 +20,42 @@ const ALLOWED_QUERY_KEYS: Record<ProxyEndpoint, string[]> = {
   "health-data": ["date", "tz", "device_id"],
 };
 
+const MAX_UPSTREAM_BYTES = 1_048_576;
+
+/**
+ * 边读边计数，超过上限立即中止。先读完再判断大小会让恶意/故障上游
+ * 把容器内存（compose 默认 128m）撑爆。超限返回 null。
+ */
+async function readLimited(res: Response, limit: number): Promise<ArrayBuffer | null> {
+  const declared = Number(res.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > limit) {
+    await res.body?.cancel();
+    return null;
+  }
+  if (!res.body) return new ArrayBuffer(0);
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out.buffer;
+}
+
 function getDashboardUrl(dashboardId: string): string | null {
   const dashboards = getSiteConfig().dashboards;
   const match = dashboards.find((dashboard) => dashboard.id === dashboardId);
@@ -62,10 +98,18 @@ export async function handleProxy(url: URL): Promise<Response> {
         Accept: "application/json",
       },
       signal: AbortSignal.timeout(6000),
+      // 不跟随重定向：上游（好友面板，不受本机控制）一个 302 就能把请求
+      // 引向内网地址（NAS 管理页、路由器等），再把内容原样转发给访客。
+      redirect: "manual",
     });
 
-    const body = await upstream.arrayBuffer();
-    if (body.byteLength > 1_048_576) {
+    if (upstream.status >= 300 && upstream.status < 400) {
+      await upstream.body?.cancel();
+      return Response.json({ error: "Upstream redirect not allowed" }, { status: 502 });
+    }
+
+    const body = await readLimited(upstream, MAX_UPSTREAM_BYTES);
+    if (!body) {
       return Response.json({ error: "Response too large" }, { status: 502 });
     }
 

@@ -8,13 +8,17 @@ import {
   upsertDeviceState,
   hmacTitle,
   getDeviceState,
+  getLatestActivity,
   setDeviceOffline,
   db,
 } from "../db";
-import { OFFLINE_MARKER_APP_ID } from "../services/ios";
-import type { DeviceState } from "../types";
+import { IOS_MAX_SESSION_MS, OFFLINE_MARKER_APP_ID, isOfflineMarker } from "../services/ios";
+import type { ActivityRecord, DeviceState } from "../types";
+import { invalidBody, isJsonObject } from "../services/body";
 
 const MAX_TITLE_LENGTH = 256;
+// 与自定义映射的 key 上限一致；进程名 / 包名 / bundle id 远小于此
+const MAX_APP_ID_LENGTH = 160;
 
 export async function handleReport(req: Request): Promise<Response> {
   // Auth
@@ -37,10 +41,17 @@ export async function handleReport(req: Request): Promise<Response> {
   } catch {
     return Response.json({ error: "Invalid JSON" }, { status: 400 });
   }
+  if (!isJsonObject(body)) return invalidBody();
 
   const appId = typeof body.app_id === "string" ? body.app_id.trim() : "";
   if (!appId) {
     return Response.json({ error: "app_id required" }, { status: 400 });
+  }
+  if (appId.length > MAX_APP_ID_LENGTH) {
+    return Response.json(
+      { error: `app_id too long (max ${MAX_APP_ID_LENGTH})` },
+      { status: 400 }
+    );
   }
 
   // 客户端上报的本机应用显示名（如 Android PackageManager 的 label）。
@@ -124,8 +135,20 @@ export async function handleReport(req: Request): Promise<Response> {
           state.app_id.toLowerCase() === effectiveAppId.toLowerCase();
       }
     }
-    if (!state || !state.is_online || !matches || isStale) {
+    if (!state || !matches || isStale) {
       return Response.json({ ok: true, ignored: true });
+    }
+    // 设备已因超时判离线时，关闭事件仍属于当前会话（长时间玩游戏的常态），
+    // 要写入标记让时间线按真实时长结算。但两种情况不再接受：
+    //   - 当前会话已经被显式关闭过（最近一条活动就是离线标记）；
+    //   - 距本次打开已超过会话上限（时间线反正按超时结算，标记没有意义）。
+    if (!state.is_online) {
+      const latest = getLatestActivity.get(device.device_id) as ActivityRecord | null;
+      const alreadyClosed = !latest || isOfflineMarker(latest.app_id);
+      const tooLate = !Number.isFinite(openedMs) || eventMs - openedMs > IOS_MAX_SESSION_MS;
+      if (alreadyClosed || tooLate || appId === "*") {
+        return Response.json({ ok: true, ignored: true });
+      }
     }
     const now = new Date().toISOString();
     try {

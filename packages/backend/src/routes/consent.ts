@@ -1,5 +1,6 @@
 import { authenticateToken } from "../middleware/auth";
 import { getDeviceConsent, isExplicitConsentRequired, upsertDeviceConsent } from "../db";
+import { invalidBody, isJsonObject } from "../services/body";
 
 const MAX_SCOPES = 16;
 const MAX_SCOPE_LENGTH = 64;
@@ -62,6 +63,7 @@ export async function handleConsentPost(req: Request): Promise<Response> {
   } catch {
     return Response.json({ error: "Invalid JSON" }, { status: 400 });
   }
+  if (!isJsonObject(body)) return invalidBody();
 
   const existing = getDeviceConsent(device.device_id);
 

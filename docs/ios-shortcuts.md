@@ -11,11 +11,13 @@ iOS 沙盒不允许任何 App 在后台读取"当前前台应用"，所以 iOS �
 DEVICE_TOKEN_3=随机token3:my-iphone:我的iPhone:ios
 DEVICE_TOKEN_4=随机token4:my-ipad:我的iPad:ios
 
-# 可选：iOS 最后一次上报后多少分钟视为离线，默认 30
-IOS_IDLE_MINUTES=30
+# 可选：没收到关闭事件时，多少分钟后视为离线 / 该段按多少分钟结算，默认 60
+IOS_IDLE_MINUTES=60
+# 可选：收到关闭事件时，单次会话按真实时长计入的上限，默认 240
+IOS_MAX_SESSION_MINUTES=240
 ```
 
-> 仓库自带的 compose 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6` 和 `IOS_IDLE_MINUTES`；
+> 仓库自带的 compose 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6`、`IOS_IDLE_MINUTES` 和 `IOS_MAX_SESSION_MINUTES`；
 > 如果用的是自己写的 compose，记得同样透传。官方镜像不包含本改动，需要用本仓库 `docker compose build`。
 
 ### iOS 设备的行为差异
@@ -24,7 +26,7 @@ IOS_IDLE_MINUTES=30
 |---|---|---|
 | 上报方式 | agent 每 60 秒心跳 | App 打开/关闭时触发 |
 | 离线判定 | 1 分钟无上报 | `IOS_IDLE_MINUTES` 无上报，或收到匹配的离线上报 |
-| 时间线 | 间隔 > 2 分钟视为离开，该段记 1 分钟 | 间隔 ≤ `IOS_IDLE_MINUTES` 整段计入；超出、或之后再无事件，则按该值封顶 |
+| 时间线 | 间隔 > 2 分钟视为离开，该段记 1 分钟 | 以关闭事件结束：按真实时长计入，上限 `IOS_MAX_SESSION_MINUTES`；<br>没有关闭事件（切到别的 App 或之后再无事件）：`IOS_IDLE_MINUTES` 内整段计入，超出按该值封顶 |
 | 去重 | 10 秒窗口去重 | 不去重（每次打开都是会话边界），相邻同应用段合并 |
 | 跨午夜 | 按日界线切分 | 同左（如 23:55 打开、00:05 关闭，两天各记 5 分钟） |
 
@@ -52,6 +54,7 @@ IOS_IDLE_MINUTES=30
 ```
 
 - 只有设备当前显示的应用就是 `原神`、且关闭时间不早于这次打开时才会置为离线，否则忽略（返回 `ignored: true`）。
+- 玩得比 `IOS_IDLE_MINUTES` 久时，面板会先因超时显示离线；之后收到的关闭事件仍会被接受，时间线按真实时长补齐（不超过 `IOS_MAX_SESSION_MINUTES`）。
   这是为了处理切换 App 时"A 关闭"晚于"B 打开"到达、以及同一 App 快速重开的情况。关闭同样建议带 `timestamp`。
 - 早于当前会话的"打开"会补进时间线历史，但不覆盖当前状态（返回 `stale: true`）。
 - 服务端写库失败时返回 `503`（`retryable: true`），可以在快捷指令里重试一次。
@@ -98,5 +101,6 @@ IOS_IDLE_MINUTES=30
 ## 4. 已知局限
 
 - 只有建了自动化的 App 会上报。
-- 锁屏、熄屏没有官方触发器。停在某个 App 里锁屏，面板会继续显示它，直到 `IOS_IDLE_MINUTES` 超时。
+- 锁屏、熄屏没有官方触发器。停在某个 App 里锁屏，面板会继续显示它，直到 `IOS_IDLE_MINUTES` 超时；
+  之后再回到这个 App 并关掉它，这段锁屏时间也会被算进使用时长（不超过 `IOS_MAX_SESSION_MINUTES`）。
 - 「获取当前播放的歌曲」只能读 Apple Music。

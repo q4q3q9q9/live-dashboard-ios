@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"];
 
 // 路由模块在 import 时读取环境变量，必须先设置再动态 import
 process.env.DB_PATH = join(dir, "test.db");
 process.env.HASH_SECRET = "test-secret";
 process.env.IOS_IDLE_MINUTES = "30";
+process.env.IOS_MAX_SESSION_MINUTES = "240";
 DEVICES.forEach((d, i) => {
   process.env[`DEVICE_TOKEN_${i + 1}`] = `tok-${d}:dev-${d}:Dev ${d}:ios`;
 });
@@ -19,6 +20,10 @@ process.env[`DEVICE_TOKEN_${DEVICES.length + 1}`] = "tok-win:dev-win:PC:windows"
 let handleReport: (req: Request) => Promise<Response>;
 let handleCurrent: (ip: string) => Response;
 let handleTimeline: (url: URL) => Response;
+let handleHealthWebhook: (req: Request) => Promise<Response>;
+let handleHealthData: (req: Request) => Promise<Response>;
+let handleConsentPost: (req: Request) => Promise<Response>;
+let handleProxy: (url: URL) => Promise<Response>;
 let dbmod: typeof import("./db");
 
 beforeAll(async () => {
@@ -26,6 +31,10 @@ beforeAll(async () => {
   ({ handleReport } = await import("./routes/report"));
   ({ handleCurrent } = await import("./routes/current"));
   ({ handleTimeline } = await import("./routes/timeline"));
+  ({ handleHealthWebhook } = await import("./routes/health-webhook"));
+  ({ handleHealthData } = await import("./routes/health-data"));
+  ({ handleConsentPost } = await import("./routes/consent"));
+  ({ handleProxy } = await import("./routes/proxy"));
 });
 
 afterAll(() => {
@@ -35,15 +44,28 @@ afterAll(() => {
 
 const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
 
+function post(path: string, device: string, body: unknown) {
+  return new Request(`http://local${path}`, {
+    method: "POST",
+    headers: { authorization: `Bearer tok-${device}`, "content-type": "application/json" },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
 async function report(device: string, body: Record<string, unknown>) {
-  const res = await handleReport(
-    new Request("http://local/api/report", {
-      method: "POST",
-      headers: { authorization: `Bearer tok-${device}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    })
-  );
+  const res = await handleReport(post("/api/report", device, body));
   return { status: res.status, json: (await res.json()) as Record<string, unknown> };
+}
+
+/** 把设备当前会话整体挪到 minutes 分钟前，并像超时任务那样判离线 */
+function ageSession(device: string, minutes: number) {
+  const shift = `'-${minutes} minutes'`;
+  dbmod.db.run(`UPDATE activities SET started_at = strftime('%Y-%m-%dT%H:%M:%fZ', started_at, ${shift})
+    WHERE device_id = 'dev-${device}'`);
+  dbmod.db.run(`UPDATE device_states SET is_online = 0,
+    opened_at = strftime('%Y-%m-%dT%H:%M:%fZ', opened_at, ${shift}),
+    last_seen_at = strftime('%Y-%m-%dT%H:%M:%fZ', last_seen_at, ${shift})
+    WHERE device_id = 'dev-${device}'`);
 }
 
 async function current() {
@@ -200,5 +222,135 @@ describe("其他平台不受影响", () => {
       .query("SELECT COUNT(*) AS n FROM activities WHERE device_id = 'dev-win'")
       .get() as { n: number };
     expect(n.n).toBe(1);
+  });
+});
+
+describe("长会话（超过离线超时）", () => {
+  test("超时判离线后收到关闭，按真实时长计入", async () => {
+    await report("l", { app_id: "原神" });
+    ageSession("l", 50);
+    const close = await report("l", { app_id: "原神", offline: true });
+    expect(close.json.offline).toBe(true);
+    const segs = await timeline("l");
+    expect(segs.map((s) => s.duration_minutes)).toEqual([50]);
+  });
+
+  test("已显式关闭过的会话，重复关闭被忽略", async () => {
+    const again = await report("l", { app_id: "原神", offline: true });
+    expect(again.json.ignored).toBe(true);
+  });
+
+  test("超过会话上限的关闭被忽略，按离线超时结算", async () => {
+    await report("m", { app_id: "原神" });
+    ageSession("m", 300);
+    const close = await report("m", { app_id: "原神", offline: true });
+    expect(close.json.ignored).toBe(true);
+    const segs = await timeline("m");
+    expect(segs[0]!.duration_minutes).toBe(30);
+  });
+
+  test("已超时离线的设备不接受无条件离线（*）补记时长", async () => {
+    await report("n", { app_id: "原神" });
+    ageSession("n", 50);
+    const r = await report("n", { app_id: "*", offline: true });
+    expect(r.json.ignored).toBe(true);
+  });
+});
+
+describe("健康数据", () => {
+  test("Health Auto Export 同一时段重发时更新数值", async () => {
+    const send = (qty: number) =>
+      handleHealthWebhook(
+        post("/api/health-webhook", "o", {
+          data: { metrics: [{ name: "step_count", units: "count",
+            data: [{ date: "2026-01-10 10:00:00 +0800", qty }] }] },
+        })
+      );
+    await send(1200);
+    await send(3400);
+    const rows = dbmod.db
+      .query("SELECT value FROM health_records WHERE device_id = 'dev-o' AND type = 'steps'")
+      .all() as { value: number }[];
+    expect(rows.map((r) => r.value)).toEqual([3400]);
+  });
+
+  test("records 里的 null 条目被跳过而不是 500", async () => {
+    const res = await handleHealthData(post("/api/health-data", "o", { records: [null] }));
+    expect(res.status).toBe(200);
+  });
+});
+
+describe("输入校验", () => {
+  test("请求体不是对象时返回 400", async () => {
+    for (const body of ["null", "[]", "42"]) {
+      expect((await handleReport(post("/api/report", "p", body))).status).toBe(400);
+      expect((await handleConsentPost(post("/api/consent", "p", body))).status).toBe(400);
+      expect((await handleHealthData(post("/api/health-data", "p", body))).status).toBe(400);
+    }
+  });
+
+  test("app_id 超长返回 400 且不入库", async () => {
+    const r = await report("p", { app_id: "x".repeat(161) });
+    expect(r.status).toBe(400);
+    const n = dbmod.db
+      .query("SELECT COUNT(*) AS n FROM activities WHERE device_id = 'dev-p'")
+      .get() as { n: number };
+    expect(n.n).toBe(0);
+  });
+});
+
+describe("多面板代理", () => {
+  let upstream: ReturnType<typeof Bun.serve>;
+  let internal: ReturnType<typeof Bun.serve>;
+  let internalHit = false;
+
+  beforeAll(() => {
+    internal = Bun.serve({ port: 0, fetch() { internalHit = true; return new Response("secret"); } });
+    upstream = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const path = new URL(req.url).pathname;
+        if (path === "/api/current") {
+          return Response.redirect(`http://127.0.0.1:${internal.port}/admin`, 302);
+        }
+        if (path === "/api/config") {
+          // 无 content-length 的流式大响应
+          const chunk = new Uint8Array(256 * 1024);
+          let sent = 0;
+          return new Response(new ReadableStream({
+            pull(c) { if (sent++ < 40) c.enqueue(chunk); else c.close(); },
+          }));
+        }
+        return Response.json({ ok: true });
+      },
+    });
+    process.env.EXTERNAL_DASHBOARDS = JSON.stringify([
+      { id: "friend", name: "Friend", url: `http://127.0.0.1:${upstream.port}` },
+    ]);
+  });
+
+  afterAll(() => {
+    upstream?.stop(true);
+    internal?.stop(true);
+    delete process.env.EXTERNAL_DASHBOARDS;
+  });
+
+  const proxy = (endpoint: string) =>
+    handleProxy(new URL(`http://local/api/proxy?dashboard_id=friend&endpoint=${endpoint}`));
+
+  test("不跟随上游重定向", async () => {
+    const res = await proxy("current");
+    expect(res.status).toBe(502);
+    expect(internalHit).toBe(false);
+  });
+
+  test("超大响应边读边截断", async () => {
+    expect((await proxy("config")).status).toBe(502);
+  });
+
+  test("正常响应照常转发", async () => {
+    const res = await proxy("timeline");
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ ok: true });
   });
 });

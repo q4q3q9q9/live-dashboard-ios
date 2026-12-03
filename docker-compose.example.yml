@@ -20,7 +20,9 @@ services:
       - DEVICE_TOKEN_5=${DEVICE_TOKEN_5:-}
       - DEVICE_TOKEN_6=${DEVICE_TOKEN_6:-}
       - HASH_SECRET=${HASH_SECRET}
-      - IOS_IDLE_MINUTES=${IOS_IDLE_MINUTES:-30}
+      - IOS_IDLE_MINUTES=${IOS_IDLE_MINUTES:-60}
+      - IOS_MAX_SESSION_MINUTES=${IOS_MAX_SESSION_MINUTES:-240}
+      - TRUSTED_IP_HEADER=${TRUSTED_IP_HEADER:-}
     volumes:
       - dashboard_data:/data
     mem_limit: 128m

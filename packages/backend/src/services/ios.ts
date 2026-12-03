@@ -5,23 +5,36 @@
 //   - 离线判定不能沿用 1 分钟超时，否则打开 App 一分钟后就显示离线；
 //   - 时间线不能把 >2 分钟的间隔当作设备离开，否则玩一小时只记 1 分钟。
 // 取而代之：iOS 用 IOS_IDLE_MINUTES 作为超时，并支持 App 关闭时的显式离线上报。
+//
+// 两个时长：
+//   IOS_IDLE_MINUTES        没收到关闭事件时，多久后视为离线 / 该段按多久结算（默认 60）
+//   IOS_MAX_SESSION_MINUTES 收到关闭事件时，会话按真实时长计入的上限（默认 240）。
+//                           iOS 锁屏不触发任何自动化，"挂着 App 锁屏"与"一直在玩"
+//                           分不清，上限防止忘关的会话把时长撑爆；超出则按 IDLE 结算。
 
-const DEFAULT_IOS_IDLE_MINUTES = 30;
-const MAX_IOS_IDLE_MINUTES = 24 * 60;
+const MAX_MINUTES = 24 * 60;
 
-function parseIdleMinutes(raw: string | undefined): number {
-  if (!raw) return DEFAULT_IOS_IDLE_MINUTES;
+function parseMinutes(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
   const n = Number(raw);
   if (!Number.isFinite(n) || n < 1) {
-    console.warn(`[ios] IOS_IDLE_MINUTES="${raw}" 非法，使用默认 ${DEFAULT_IOS_IDLE_MINUTES}`);
-    return DEFAULT_IOS_IDLE_MINUTES;
+    console.warn(`[ios] ${name}="${raw}" 非法，使用默认 ${fallback}`);
+    return fallback;
   }
-  return Math.min(Math.floor(n), MAX_IOS_IDLE_MINUTES);
+  return Math.min(Math.floor(n), MAX_MINUTES);
 }
 
 /** iOS 设备最后一次上报后多久视为离线（分钟）。 */
-export const IOS_IDLE_MINUTES = parseIdleMinutes(process.env.IOS_IDLE_MINUTES);
+export const IOS_IDLE_MINUTES = parseMinutes("IOS_IDLE_MINUTES", 60);
 export const IOS_IDLE_MS = IOS_IDLE_MINUTES * 60 * 1000;
+
+/** 有显式关闭事件时，单个会话按真实时长计入的上限（分钟），不小于 IDLE。 */
+export const IOS_MAX_SESSION_MINUTES = Math.max(
+  parseMinutes("IOS_MAX_SESSION_MINUTES", 240),
+  IOS_IDLE_MINUTES
+);
+export const IOS_MAX_SESSION_MS = IOS_MAX_SESSION_MINUTES * 60 * 1000;
 
 /**
  * 离线标记的 app_id。写入 activities 表仅用于给时间线上一段"封口"，

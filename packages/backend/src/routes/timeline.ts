@@ -8,7 +8,7 @@ import type { ActivityRecord, TimelineSegment } from "../types";
 import { getConfiguredDeviceIds, isConfiguredDeviceId } from "../middleware/auth";
 import { getUtcDayRange, parseTimezoneOffset } from "../services/date-range";
 import { resolveAppMeta } from "../services/app-mapper";
-import { IOS_IDLE_MS, isOfflineMarker } from "../services/ios";
+import { IOS_IDLE_MS, IOS_MAX_SESSION_MS, isOfflineMarker } from "../services/ios";
 
 export function handleTimeline(url: URL): Response {
   const date = url.searchParams.get("date");
@@ -67,23 +67,30 @@ export function handleTimeline(url: URL): Response {
   // Gap threshold: if time between two consecutive activities exceeds this,
   // the device was likely offline (sleep/shutdown). Agent heartbeats every 60s,
   // so a 2-minute gap means the device went away.
-  // iOS 没有心跳（只在 App 打开/关闭时上报），改用 IOS_IDLE_MINUTES：
-  // 间隔在阈值内视为一直在用，超出则这一段按阈值封顶，与离线判定保持一致。
+  // iOS 没有心跳（只在 App 打开/关闭时上报）：
+  //   - 下一条是显式关闭（离线标记）：会话按真实时长计入，上限 IOS_MAX_SESSION_MINUTES；
+  //   - 否则（切到别的 App、或之后再无事件）：间隔在 IOS_IDLE_MINUTES 内整段计入，
+  //     超出按 IDLE 封顶，与离线判定保持一致。
   const GAP_THRESHOLD_MS = 2 * 60 * 1000;
-  const gapPolicy = (platform: string) =>
+  const gapPolicy = (platform: string, nextIsClose: boolean) =>
     platform === "ios"
-      ? { threshold: IOS_IDLE_MS, cap: IOS_IDLE_MS }
+      ? nextIsClose
+        ? { threshold: IOS_MAX_SESSION_MS, cap: IOS_IDLE_MS }
+        : { threshold: IOS_IDLE_MS, cap: IOS_IDLE_MS }
       : { threshold: GAP_THRESHOLD_MS, cap: 60_000 };
 
   // Find the next activity for every device in one reverse pass. The former
   // nested forward search was O(n²) for interleaved device timelines.
   const nextStartedAt = new Array<string | null>(activities.length).fill(null);
-  const nextByDevice = new Map<string, string>();
+  const nextIsClose = new Array<boolean>(activities.length).fill(false);
+  const nextByDevice = new Map<string, ActivityRecord>();
   for (let i = activities.length - 1; i >= 0; i--) {
     const activity = activities[i];
     if (!activity) continue;
-    nextStartedAt[i] = nextByDevice.get(activity.device_id) ?? null;
-    nextByDevice.set(activity.device_id, activity.started_at);
+    const next = nextByDevice.get(activity.device_id);
+    nextStartedAt[i] = next?.started_at ?? null;
+    nextIsClose[i] = !!next && isOfflineMarker(next.app_id);
+    nextByDevice.set(activity.device_id, activity);
   }
 
   // 先按完整会话算出每段的 [startMs, endMs]，裁剪放到最后
@@ -113,7 +120,7 @@ export function handleTimeline(url: URL): Response {
     // If the gap to the next activity exceeds the threshold, the device was
     // offline in between. Cap this segment's end to 1 minute after its start
     // (approximate last heartbeat window) instead of spanning the full gap.
-    const gap = gapPolicy(a.platform);
+    const gap = gapPolicy(a.platform, nextIsClose[i] ?? false);
     if (endedAt && endMs - startMs > gap.threshold) {
       endMs = startMs + gap.cap;
       endedAt = new Date(endMs).toISOString();

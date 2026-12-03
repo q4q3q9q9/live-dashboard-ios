@@ -207,6 +207,11 @@ export const getTimelineByRangeAndDevice = db.prepare(`
 `);
 
 // 参数：iOS 超时分钟数。iOS 只有事件触发上报、没有心跳，不能用 1 分钟超时。
+// 设备最近一条活动（判断当前会话是否已被显式关闭过）
+export const getLatestActivity = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? ORDER BY started_at DESC LIMIT 1
+`);
+
 // 时间线跨日：某设备在日界线之前的最后一条 / 之后的第一条事件
 export const getActivityBefore = db.prepare(`
   SELECT * FROM activities WHERE device_id = ? AND started_at < ?
