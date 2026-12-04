@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useDashboard } from "@/hooks/useDashboard";
 import { useConfig, useConfigLoader, ConfigContext } from "@/hooks/useConfig";
 import type { CurrentResponse, DashboardProfile, DeviceState } from "@/lib/api";
-import { fetchCurrent, fetchHealthData } from "@/lib/api";
+import { fetchCurrent } from "@/lib/api";
 import Header from "@/components/Header";
 import CurrentStatus from "@/components/CurrentStatus";
 import DeviceCard from "@/components/DeviceCard";
@@ -61,7 +61,6 @@ function HomeInner() {
   const [dashboardSnapshots, setDashboardSnapshots] = useState<Record<string, DashboardSnapshot>>({});
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
   const [tab, setTab] = useState<"activity" | "health">("activity");
-  const [hasHealthData, setHasHealthData] = useState(false);
   // 多面板「总览」是一个独立视图模式：打开时只展示各面板的卡片，
   // 当前面板的详细内容（状态气泡/设备/时间线）整体让位；点任意卡片
   // 即切换到该面板并自动回到详细视图。竖屏访问为主，两种模式不叠加。
@@ -115,10 +114,6 @@ function HomeInner() {
     };
   }, [dashboards]);
 
-  useEffect(() => {
-    if (!hasHealthData && tab === "health") setTab("activity");
-  }, [hasHealthData, tab]);
-
   const currentAppByDevice = useMemo(() => {
     const map: Record<string, string> = {};
     if (current?.devices) {
@@ -160,37 +155,6 @@ function HomeInner() {
     }
     return pickFocusDevice(devices);
   }, [devices, selectedDeviceId]);
-
-  const selectedDeviceIdResolved = selectedDevice?.device_id;
-
-  useEffect(() => {
-    if (!selectedDate || !selectedDeviceIdResolved) {
-      setHasHealthData(false);
-      return;
-    }
-
-    const controller = new AbortController();
-    setHasHealthData(false);
-
-    fetchHealthData(
-      selectedDate,
-      controller.signal,
-      selectedDeviceIdResolved,
-      activeDashboardId ? { dashboardId: activeDashboardId } : undefined,
-    )
-      .then((result) => {
-        if (!controller.signal.aborted) {
-          setHasHealthData(result.records.length > 0);
-        }
-      })
-      .catch(() => {
-        if (!controller.signal.aborted) {
-          setHasHealthData(false);
-        }
-      });
-
-    return () => controller.abort();
-  }, [activeDashboardId, selectedDate, selectedDeviceIdResolved]);
 
   const filteredTimeline = useMemo(() => {
     if (!timeline || !selectedDevice) return timeline;
@@ -321,32 +285,31 @@ function HomeInner() {
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
                 <DatePicker selectedDate={selectedDate} onChange={changeDate} />
-                {hasHealthData && (
-                  <div className="flex gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setTab("activity")}
-                      className={`pill-btn text-xs px-3 py-1 ${
-                        tab === "activity"
-                          ? "bg-[var(--color-primary)] text-white border-[var(--color-primary)]"
-                          : ""
-                      }`}
-                    >
-                      活动
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setTab("health")}
-                      className={`pill-btn text-xs px-3 py-1 ${
-                        tab === "health"
-                          ? "bg-[var(--color-primary)] text-white border-[var(--color-primary)]"
-                          : ""
-                      }`}
-                    >
-                      健康
-                    </button>
-                  </div>
-                )}
+                {/* 健康标签常驻：一个人的健康数据只有一处，不随左侧选中的设备变化 */}
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setTab("activity")}
+                    className={`pill-btn text-xs px-3 py-1 ${
+                      tab === "activity"
+                        ? "bg-[var(--color-primary)] text-white border-[var(--color-primary)]"
+                        : ""
+                    }`}
+                  >
+                    活动
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTab("health")}
+                    className={`pill-btn text-xs px-3 py-1 ${
+                      tab === "health"
+                        ? "bg-[var(--color-primary)] text-white border-[var(--color-primary)]"
+                        : ""
+                    }`}
+                  >
+                    健康
+                  </button>
+                </div>
               </div>
 
               <div className="separator-dashed mb-3" />
@@ -372,11 +335,7 @@ function HomeInner() {
                   ) : null}
                 </>
               ) : (
-                <HealthData
-                  selectedDate={selectedDate}
-                  deviceId={selectedDevice?.device_id}
-                  dashboardId={activeDashboardId}
-                />
+                <HealthData selectedDate={selectedDate} dashboardId={activeDashboardId} />
               )}
             </div>
           </div>

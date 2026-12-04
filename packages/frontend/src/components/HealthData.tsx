@@ -31,11 +31,17 @@ const CORE_TYPES = ["heart_rate", "oxygen_saturation", "steps", "active_calories
 
 interface Props {
   selectedDate: string;
-  deviceId?: string;
   dashboardId?: string;
 }
 
-export default function HealthData({ selectedDate, deviceId, dashboardId }: Props) {
+function isToday(date: string): boolean {
+  const now = new Date();
+  const local = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  return date === local;
+}
+
+// 不按设备过滤：健康数据属于"人"，不管是哪台设备上报的都在这里展示
+export default function HealthData({ selectedDate, dashboardId }: Props) {
   const [data, setData] = useState<HealthDataResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -46,7 +52,7 @@ export default function HealthData({ selectedDate, deviceId, dashboardId }: Prop
     setLoading(true);
     setError(null);
 
-    fetchHealthData(selectedDate, controller.signal, deviceId, dashboardId ? { dashboardId } : undefined)
+    fetchHealthData(selectedDate, controller.signal, undefined, dashboardId ? { dashboardId } : undefined)
       .then((d) => {
         if (!controller.signal.aborted) setData(d);
       })
@@ -60,7 +66,7 @@ export default function HealthData({ selectedDate, deviceId, dashboardId }: Prop
       });
 
     return () => controller.abort();
-  }, [dashboardId, selectedDate, deviceId]);
+  }, [dashboardId, selectedDate]);
 
   // Group records by type, get latest value for each
   const grouped = useMemo(() => {
@@ -109,7 +115,9 @@ export default function HealthData({ selectedDate, deviceId, dashboardId }: Prop
     return (
       <div className="text-center py-8">
         <p className="text-lg mb-1">(´-ω-`)</p>
-        <p className="text-xs text-[var(--color-text-muted)]">今天还没有健康数据呢~</p>
+        <p className="text-xs text-[var(--color-text-muted)]">
+          {isToday(selectedDate) ? "今天" : "这天"}还没有健康数据呢~
+        </p>
       </div>
     );
   }
