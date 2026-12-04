@@ -2,7 +2,11 @@
 
 实时设备活动仪表盘 — 公开展示你正在使用的应用，拥有二次元风格 UI 和隐私优先设计。
 
-在线演示：https://now.monikadream.homes/
+在线演示（原项目）：https://now.monikadream.homes/
+
+> 🍎 **关于本仓库**：这是 [Monika-Dream/live-dashboard](https://github.com/Monika-Dream/live-dashboard) 的 fork，
+> 在原项目基础上增加了 **iOS / iPadOS 支持**（通过系统「快捷指令」上报），并修复了若干问题、调整了部分前端交互。
+> 改动汇总见下文 [本 Fork 的改动](#本-fork-的改动)；其余内容与原项目一致。
 
 > 🤖 **用 AI 帮你部署？** 把 [AI_README.md](AI_README.md) 喂给你的 AI 助手——那是专门写给 AI 读的部署手册，含环境变量真源表、部署自检清单和全部真实用户踩坑的排查表。
 
@@ -25,7 +29,7 @@
 - 自定义应用映射：挂载一个 JSON 文件即可新增/覆盖应用名与文案，无需改代码重构建
 - 系统托盘常驻 + AFK 检测（看视频/听歌时自动豁免）
 - 音乐检测（Spotify、QQ音乐、网易云等）
-- Health Connect 健康数据同步（Android）
+- 健康数据同步：Health Connect（Android）、Apple 健康（经 Health Auto Export 推送）
 - 多设备多平台支持（Windows / macOS / Linux / Android / iOS·iPadOS 快捷指令）
 
 ## 快速开始
@@ -48,6 +52,9 @@ echo "Token: $TOKEN  ← Agent 配置用"
 ```
 
 详细部署说明（docker-compose、VPS + Nginx + HTTPS）见 [Wiki - 快速部署](https://github.com/Monika-Dream/live-dashboard/wiki/快速部署)。
+
+> ⚠️ **使用本 fork 的功能时**：上面的 `ghcr.io/monika-dream/live-dashboard` 是原项目镜像，**不包含**本 fork 的改动
+> （例如不认识 `ios` 平台，对应的 token 会被跳过）。请克隆本仓库后用 `docker compose build && docker compose up -d` 自行构建。
 
 ## Agent 下载
 
@@ -106,6 +113,7 @@ echo "Token: $TOKEN  ← Agent 配置用"
 - [自定义](https://github.com/Monika-Dream/live-dashboard/wiki/自定义) — 显示名、元数据、主题色
 - [本地开发](https://github.com/Monika-Dream/live-dashboard/wiki/本地开发) — 从源码构建
 - [手环/手表健康数据接入指南](docs/wearables-health-guide.md) — 小米/华为/WearOS/Apple Watch 各家路径、常见坑、故障排查
+- [iOS / iPadOS 接入（快捷指令）](docs/ios-shortcuts.md) — 本 fork 新增：服务端配置、上报接口、快捷指令与自动化搭建、已知局限
 
 ## 自定义应用映射
 
@@ -158,6 +166,7 @@ EXTERNAL_DASHBOARDS='[{"id":"friend1","name":"小明的面板","url":"https://no
 
 - `id` 任意唯一标识（`local` 保留给本站）；`url` 是对方站点根地址（须为 http/https）
 - 数据经本站 `/api/proxy` 只读转发，浏览器不直连对方站点，也不需要对方做任何配置
+- 对方站点 http→https 之类的**同主机**跳转会自动跟随；跳到其他主机一律拒绝（本 fork）
 
 ## 隐私与安全
 
@@ -165,9 +174,56 @@ EXTERNAL_DASHBOARDS='[{"id":"friend1","name":"小明的面板","url":"https://no
 
 - 窗口标题原文**永不落库**（仅存 HMAC-SHA256 去重哈希，`HASH_SECRET` 必填）
 - 四级隐私：聊天/邮件/金融/系统工具默认隐藏标题；**银行、券商、密码管理器、验证器、政务类整应用匿名化**为"私密应用"，只保留使用时长
+  - 本 fork 补充：除显示名外，还按原始标识（包名 / bundle id，如 `com.8bit.bitwarden`）兜底识别私密应用，iOS 用 bundle id 上报时同样匿名
 - 上报鉴权用 Bearer Token（`DEVICE_TOKEN_N`），公开接口只读且不含设备令牌信息
-- 多面板代理只允许白名单端点（current/timeline/health-data/config）、6 秒超时、1MB 响应上限，目标地址只能来自你自己的环境变量配置
+- 多面板代理只允许白名单端点（current/timeline/health-data/config）、6 秒超时、1MB 响应上限（本 fork 改为边读边计数，超限立即中止），目标地址只能来自你自己的环境变量配置
 - 可选 `REQUIRE_EXPLICIT_CONSENT=1`：开启后设备必须先 POST `/api/consent` 明确同意，才能上报活动/健康数据
+
+## 本 Fork 的改动
+
+### iOS / iPadOS 支持
+
+iOS 沙盒不允许后台读取前台应用，因此没有 agent，改用系统「快捷指令 → 自动化 → App 打开 / 关闭」触发上报。
+完整搭建步骤见 [docs/ios-shortcuts.md](docs/ios-shortcuts.md)。
+
+- 新增平台 `ios`（iPhone、iPad 都用它）：`DEVICE_TOKEN_N=token:my-iphone:我的iPhone:ios`
+- `/api/report` 新增 `offline: true`（App 关闭时上报）；`app_id: "*"` 为无条件离线（适合睡眠专注模式）
+- iOS 没有心跳，离线判定与时间线结算按 iOS 的事件模型单独处理：
+  - 没收到关闭事件：`IOS_IDLE_MINUTES`（默认 60）后判离线，该段按此封顶
+  - 收到关闭事件：按真实时长计入，上限 `IOS_MAX_SESSION_MINUTES`（默认 240）；超时离线后到达的关闭仍会被接受
+- 乱序保护：快捷指令带上 `timestamp`（ISO 8601）后，早于当前会话的迟到"关闭 / 打开"会被正确忽略或只补进历史
+- 时间线：跨午夜的会话按日界线切分到两天；同一 App 的重复打开会合并成一段
+- 自定义映射 JSON 新增 `ios` 段；前端 iOS 设备显示 🍎
+
+### 前端调整
+
+- 打开网页时，左侧焦点自动落在**最近有上报**的设备上（在线优先），之后不再随轮询跳动；设备列表顺序不变
+- 「活动 / 健康」标签常驻，健康面板展示全部设备的健康数据，不再绑定左侧选中的设备
+- 设备卡片与顶部设备总览共用同一套平台图标
+
+### 问题修复
+
+- **Health Auto Export**：同一时段重复推送时更新数值（此前会一直停留在第一次的旧值）
+- **多面板代理**：不再跟随跨主机重定向，避免被引向内网地址；响应超过 1MB 立即中止，不再先整体读入内存
+- **输入校验**：请求体不是 JSON 对象时返回 400（此前为 500）；`app_id` 上限 160 字符
+- **在线人数**：访客 IP 不再无条件信任 `X-Real-IP`（可被伪造刷人数），见下方 `TRUSTED_IP_HEADER`
+- **Docker Compose**：透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6` 及下列新环境变量
+
+### 新增环境变量
+
+| 变量 | 默认值 | 说明 |
+|------|--------|------|
+| `IOS_IDLE_MINUTES` | `60` | iOS 没收到关闭事件时，多少分钟后判离线、该段按多少分钟结算 |
+| `IOS_MAX_SESSION_MINUTES` | `240` | iOS 收到关闭事件时，单次会话按真实时长计入的上限 |
+| `TRUSTED_IP_HEADER` | 空 | 访客 IP 来源。默认：公网直连用对端地址，经内网反代时取 `X-Forwarded-For` 最右一项；**套了 Cloudflare 请设为 `cf-connecting-ip`** |
+
+### 测试
+
+```bash
+cd packages/backend
+bun install
+bun test        # 含 iOS 会话、私密匿名化、代理、输入校验等回归测试
+```
 
 ## 致谢
 
