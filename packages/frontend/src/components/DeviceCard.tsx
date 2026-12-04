@@ -1,12 +1,5 @@
 import type { DeviceState } from "@/lib/api";
-
-const platformIcons: Record<string, string> = {
-  windows: "\u{1F5A5}",
-  android: "\u{1F4F1}",
-  macos: "\u{1F4BB}",
-  linux: "\u{1F427}",
-  ios: "\u{1F34E}",
-};
+import { getPlatformIcon } from "@/lib/platform-icons";
 
 function timeAgo(isoStr: string): string {
   if (!isoStr) return "unknown";
@@ -30,7 +23,7 @@ interface DeviceCardProps {
 
 export default function DeviceCard({ device, selected, onSelect }: DeviceCardProps) {
   const isOnline = device.is_online === 1;
-  const icon = platformIcons[device.platform] || "\u{1F4BB}";
+  const icon = getPlatformIcon(device.platform);
   const battery = device.extra;
   const hasBattery = battery && typeof battery.battery_percent === "number";
 

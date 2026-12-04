@@ -8,6 +8,7 @@ import { fetchCurrent, fetchHealthData } from "@/lib/api";
 import Header from "@/components/Header";
 import CurrentStatus from "@/components/CurrentStatus";
 import DeviceCard from "@/components/DeviceCard";
+import { getPlatformIcon } from "@/lib/platform-icons";
 import DatePicker from "@/components/DatePicker";
 import Timeline from "@/components/Timeline";
 import HealthData from "@/components/HealthData";
@@ -507,17 +508,12 @@ function DashboardOverviewCard({
   );
 }
 
-const platformIcons: Record<string, string> = {
-  windows: "\u{1F5A5}",
-  android: "\u{1F4F1}",
-};
-
 function DeviceOverview({ devices }: { devices: DeviceState[] }) {
   return (
     <div className="mb-3 flex flex-wrap items-center gap-x-4 gap-y-0.5 text-[11px] text-[var(--color-text-muted)]">
       {devices.map((device) => {
         const isOnline = device.is_online === 1;
-        const icon = platformIcons[device.platform] || "\u{1F4BB}";
+        const icon = getPlatformIcon(device.platform);
         return (
           <span key={device.device_id} className={isOnline ? "" : "opacity-40"}>
             {icon} {device.device_name} · {isOnline ? (device.app_name === "idle" ? "暂时离开" : device.app_name || "idle") : "offline"}
