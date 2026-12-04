@@ -5,6 +5,8 @@ on:
     branches: [main, redesign/blossom-letter]
   release:
     types: [published]
+  # 手动触发：Actions 页面 → Publish Docker image → Run workflow
+  workflow_dispatch:
 
 env:
   REGISTRY: ghcr.io
