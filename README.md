@@ -121,7 +121,10 @@ echo "Token: $TOKEN  ← Agent 配置用"
 
 1. 把仓库根目录的 [`custom-mappings.example.json`](custom-mappings.example.json) 复制为 `custom-mappings.json`
 2. 放进数据卷（Docker 部署即 `/data/custom-mappings.json`），或用环境变量 `CUSTOM_MAPPINGS_FILE` 指定任意路径
-3. 重启容器生效
+3. 重启容器生效（日志里会出现 `[custom-mappings] 已加载 N 条自定义映射`）
+
+> 本 fork 修复：原实现在 Docker 里实际找的是 `/app/data/custom-mappings.json`，放进 `/data` 卷不会被读到；
+> 现在默认读数据库同目录（即 `/data`），旧路径仍兼容。
 
 格式（各段均可省略）：
 
@@ -208,7 +211,8 @@ iOS 沙盒不允许后台读取前台应用，因此没有 agent，改用系统�
 - **多面板代理**：不再跟随跨主机重定向，避免被引向内网地址；响应超过 1MB 立即中止，不再先整体读入内存
 - **输入校验**：请求体不是 JSON 对象时返回 400（此前为 500）；`app_id` 上限 160 字符
 - **在线人数**：访客 IP 不再无条件信任 `X-Real-IP`（可被伪造刷人数），见下方 `TRUSTED_IP_HEADER`
-- **Docker Compose**：透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6` 及下列新环境变量
+- **自定义应用映射**：放进 `/data` 卷的 `custom-mappings.json` 此前不会被读到（实际路径是 `/app/data`），已修复
+- **Docker Compose**：透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6`、`CUSTOM_MAPPINGS_FILE` 及下列新环境变量
 
 ### 新增环境变量
 

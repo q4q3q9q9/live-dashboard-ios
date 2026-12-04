@@ -24,6 +24,8 @@ services:
       - IOS_MAX_SESSION_MINUTES=${IOS_MAX_SESSION_MINUTES:-240}
       - IOS_MIN_SEGMENT_SECONDS=${IOS_MIN_SEGMENT_SECONDS:-30}
       - TRUSTED_IP_HEADER=${TRUSTED_IP_HEADER:-}
+      # 自定义应用映射：默认读 /data/custom-mappings.json，放别处时用它指定
+      - CUSTOM_MAPPINGS_FILE=${CUSTOM_MAPPINGS_FILE:-}
     volumes:
       - dashboard_data:/data
     networks:

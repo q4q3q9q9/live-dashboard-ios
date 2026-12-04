@@ -6,8 +6,9 @@
  *
  * 联动关系：
  *   - app-mapper.ts 在解析应用名/文案时最先查询本模块
- *   - 文件路径由环境变量 CUSTOM_MAPPINGS_FILE 指定，
- *     未设置时尝试 ./data/custom-mappings.json（Docker 里即 /data 卷）
+ *   - 文件路径由环境变量 CUSTOM_MAPPINGS_FILE 指定；未设置时依次尝试：
+ *       1. 数据库所在目录下的 custom-mappings.json（Docker 里即 /data 卷，与文档一致）
+ *       2. ./data/custom-mappings.json（兼容旧行为：容器里是 /app/data，本地开发是 backend/data）
  *   - 仓库根目录的 custom-mappings.example.json 是可直接抄的示例
  *
  * 文件格式（所有段都可省略）：
@@ -105,8 +106,15 @@ function loadStatusTextSection(raw: unknown): number {
 function resolveMappingsPath(): string | null {
   const fromEnv = process.env.CUSTOM_MAPPINGS_FILE?.trim();
   if (fromEnv) return fromEnv;
-  const fallback = path.join(process.cwd(), "data", "custom-mappings.json");
-  return existsSync(fallback) ? fallback : null;
+
+  // 旧实现只找 ./data/：容器 WORKDIR 是 /app，实际找的是 /app/data/，
+  // 文档所说的"放进 /data 卷"其实不会被读到。改为优先找数据库同目录。
+  const candidates: string[] = [];
+  const dbPath = process.env.DB_PATH?.trim();
+  if (dbPath) candidates.push(path.join(path.dirname(path.resolve(dbPath)), "custom-mappings.json"));
+  candidates.push(path.join(process.cwd(), "data", "custom-mappings.json"));
+
+  return candidates.find((file) => existsSync(file)) ?? null;
 }
 
 (function load() {

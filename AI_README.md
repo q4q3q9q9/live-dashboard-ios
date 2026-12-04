@@ -89,7 +89,7 @@ docker compose up -d --build   # 本 fork：--build 用仓库源码构建，不�
 | `SITE_DESC` | 否 | meta description。**是 `SITE_DESC` 不是 `SITE_DESCRIPTION`** |
 | `SITE_FAVICON` | 否 | `/` 开头的相对路径或 https URL |
 | `EXTERNAL_DASHBOARDS` | 否 | JSON 数组，聚合朋友的面板：`[{"id":"f1","name":"小明","url":"https://now.friend.example"}]`。`id` 不能用保留值 `local` |
-| `CUSTOM_MAPPINGS_FILE` | 否 | 自定义应用名/文案 JSON 的路径，默认找 `/data/custom-mappings.json`，格式见 `custom-mappings.example.json` |
+| `CUSTOM_MAPPINGS_FILE` | 否 | 自定义应用名/文案 JSON 的路径，默认找 `/data/custom-mappings.json`（数据库同目录），格式见 `custom-mappings.example.json`。改完需重启容器，日志出现 `[custom-mappings] 已加载 N 条` 即生效。（上游版本在 Docker 里实际找 `/app/data/`，放 `/data` 不生效，本 fork 已修） |
 | `REQUIRE_EXPLICIT_CONSENT` | 否 | 设 `1` 后设备必须先 POST `/api/consent` 才能上报，默认关 |
 | `IOS_IDLE_MINUTES` | 否 | 本 fork。iOS 没收到 App 关闭事件时，多少分钟后判离线、该段按多少分钟结算。默认 `60`，范围 1–1440 |
 | `IOS_MAX_SESSION_MINUTES` | 否 | 本 fork。iOS 收到关闭事件时，单次会话按真实时长计入的上限。默认 `240`，不小于 `IOS_IDLE_MINUTES` |

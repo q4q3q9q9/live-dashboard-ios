@@ -1,11 +1,18 @@
 // iOS / iPadOS 快捷指令接入的回归测试（直接调用路由处理函数，使用临时 SQLite）。
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
 const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u"];
+
+// 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
+writeFileSync(
+  join(dir, "custom-mappings.json"),
+  JSON.stringify({ ios: { "映射测试": { name: "改名成功", statusText: "正在测试喵~" } } })
+);
+delete process.env.CUSTOM_MAPPINGS_FILE;
 
 // 路由模块在 import 时读取环境变量，必须先设置再动态 import
 process.env.DB_PATH = join(dir, "test.db");
@@ -408,5 +415,14 @@ describe("时间线宽容度（30 秒）", () => {
     const segs = await timeline("u");
     expect(segs.map((s) => s.app_id)).toEqual(["微信", "B站"]);
     expect(segs[1]!.ended_at).toBeNull();
+  });
+});
+
+describe("自定义应用映射", () => {
+  test("默认读取数据库同目录（Docker 的 /data 卷）的 custom-mappings.json", async () => {
+    await report("q", { app_id: "映射测试" });
+    const dev = await deviceState("q");
+    expect(dev!.app_name).toBe("改名成功");
+    expect(dev!.status_text).toBe("正在测试喵~");
   });
 });

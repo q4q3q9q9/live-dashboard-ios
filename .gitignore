@@ -8,6 +8,8 @@ dist/
 *.db-shm
 .env
 .env.local
+# 个人的自定义应用映射（示例文件 custom-mappings.example.json 照常提交）
+custom-mappings.json
 agents/windows/config.json
 agents/android/config.sh
 agents/macos/config.json
