@@ -4,12 +4,17 @@
 > 如果你是被用户要求"帮我部署 live-dashboard"的 AI：照本文件执行，本文件的事实与仓库当前代码一一核对过，
 > 与你的推测冲突时**以本文件为准**。如果你是人类：直接看 [README.md](README.md) 就好。
 
+> 🍎 **本仓库是 fork**（上游：[Monika-Dream/live-dashboard](https://github.com/Monika-Dream/live-dashboard)），
+> 增加了 iOS / iPadOS 支持和若干修复，改动汇总见 README 的「本 Fork 的改动」。
+> **关键区别：上游镜像 `ghcr.io/monika-dream/live-dashboard` 不含本 fork 的改动**（不认识 `ios` 平台），
+> 部署本 fork 必须克隆本仓库后**自行构建镜像**（路径 A、B 已按此写）。本文件中标注「本 fork」的条目仅适用于本仓库。
+
 ## 你的任务
 
 把 live-dashboard 部署起来 = 三件事，缺一不可：
 
 1. **服务端**（一个 Docker 容器：Bun 后端 + 静态前端，SQLite 落在 `/data` 卷）
-2. **Agent**（用户的设备上装上报客户端：Windows exe / macOS 二进制 / Android APK）
+2. **Agent**（用户的设备上装上报客户端：Windows exe / macOS 二进制 / Android APK；iOS / iPadOS 无客户端，用系统「快捷指令」上报，见 [docs/ios-shortcuts.md](docs/ios-shortcuts.md)）
 3. **验证**（跑完本文件末尾的自检清单才算部署完成，不许跳过）
 
 ## 第 0 步：先问用户这三个问题
@@ -21,6 +26,9 @@
 ## 部署路径 A：docker run 快速起（本机试玩）
 
 ```bash
+# 本 fork：先在仓库根目录构建镜像（上游镜像不含本 fork 改动）
+docker build -t live-dashboard-ios .
+
 TOKEN=$(openssl rand -hex 16)
 SECRET=$(openssl rand -hex 32)
 
@@ -29,7 +37,7 @@ docker run -d --name live-dashboard \
   -v dashboard_data:/data \
   -e HASH_SECRET=$SECRET \
   -e DEVICE_TOKEN_1=$TOKEN:my-pc:我的电脑:windows \
-  ghcr.io/monika-dream/live-dashboard:latest
+  live-dashboard-ios
 
 echo "Token: $TOKEN   ← 把它填进 Agent 配置"
 ```
@@ -44,12 +52,16 @@ echo "Token: $TOKEN   ← 把它填进 Agent 配置"
 HASH_SECRET=<openssl rand -hex 32 的输出>
 DEVICE_TOKEN_1=<token>:my-pc:我的电脑:windows
 DEVICE_TOKEN_2=<另一个token>:my-phone:我的手机:android
+DEVICE_TOKEN_3=<又一个token>:my-iphone:我的iPhone:ios
 DISPLAY_NAME=你的名字
 ```
 
 ```bash
-docker compose up -d
+docker compose up -d --build   # 本 fork：--build 用仓库源码构建，不要用 pull 拉上游镜像
 ```
+
+> 本 fork 的 `docker-compose.yml` 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6`、`IOS_IDLE_MINUTES`、
+> `IOS_MAX_SESSION_MINUTES`、`TRUSTED_IP_HEADER`。第 7 台及以上设备需按下面的提示自行加透传。
 
 > ⚠️ compose 的 `environment:` 段只透传它列出的变量。如果你要用一个本文件环境变量表里有、
 > 但 compose 文件里没列的变量，必须先在 compose 的 `environment:` 段加上 `- 变量名=${变量名}`，
@@ -71,7 +83,7 @@ docker compose up -d
 | 变量 | 必填 | 格式 / 说明 |
 |------|------|------------|
 | `HASH_SECRET` | **是** | 任意长随机串（`openssl rand -hex 32`）。窗口标题永不明文落库，只存 HMAC 哈希，靠它。**没设它容器会立即退出**（日志有 `FATAL: HASH_SECRET not set`） |
-| `DEVICE_TOKEN_1`…`DEVICE_TOKEN_N` | 至少一个 | 四段冒号格式 `token:device_id:显示名:platform`。platform 只能是 `windows` / `android` / `macos` / `linux` / `ios` 之一，写错整条静默失效。显示名里可以含冒号，token 和 device_id 里不行 |
+| `DEVICE_TOKEN_1`…`DEVICE_TOKEN_N` | 至少一个 | 四段冒号格式 `token:device_id:显示名:platform`。platform 只能是 `windows` / `android` / `macos` / `linux` / `ios` 之一（全小写；iPad 也写 `ios`，没有 `ipados`），写错整条静默失效。显示名里可以含冒号，token 和 device_id 里不行 |
 | `DISPLAY_NAME` | 否 | 页面里的名字，默认 `Monika` |
 | `SITE_TITLE` | 否 | 浏览器标签页 / 分享卡片标题，默认 `{DISPLAY_NAME} Now` |
 | `SITE_DESC` | 否 | meta description。**是 `SITE_DESC` 不是 `SITE_DESCRIPTION`** |
@@ -79,11 +91,14 @@ docker compose up -d
 | `EXTERNAL_DASHBOARDS` | 否 | JSON 数组，聚合朋友的面板：`[{"id":"f1","name":"小明","url":"https://now.friend.example"}]`。`id` 不能用保留值 `local` |
 | `CUSTOM_MAPPINGS_FILE` | 否 | 自定义应用名/文案 JSON 的路径，默认找 `/data/custom-mappings.json`，格式见 `custom-mappings.example.json` |
 | `REQUIRE_EXPLICIT_CONSENT` | 否 | 设 `1` 后设备必须先 POST `/api/consent` 才能上报，默认关 |
+| `IOS_IDLE_MINUTES` | 否 | 本 fork。iOS 没收到 App 关闭事件时，多少分钟后判离线、该段按多少分钟结算。默认 `60`，范围 1–1440 |
+| `IOS_MAX_SESSION_MINUTES` | 否 | 本 fork。iOS 收到关闭事件时，单次会话按真实时长计入的上限。默认 `240`，不小于 `IOS_IDLE_MINUTES` |
+| `TRUSTED_IP_HEADER` | 否 | 本 fork。访客 IP 取自哪个请求头（只影响在线人数）。默认留空：公网直连用对端地址，经内网反代取 `X-Forwarded-For` 最右一项。**前面套了 Cloudflare 时设为 `cf-connecting-ip`** |
 | `PORT` / `DB_PATH` / `STATIC_DIR` | 否 | 默认 `3000` / `/data/live-dashboard.db` / 镜像内置，一般不动 |
 
-## Agent 配置（三端）
+## Agent 配置（三端 + iOS）
 
-从 [Releases](https://github.com/Monika-Dream/live-dashboard/releases) 下载对应平台客户端。三端都只需要两个核心配置：
+从 [Releases](https://github.com/Monika-Dream/live-dashboard/releases) 下载对应平台客户端（上游发布，与本 fork 服务端兼容）。三端都只需要两个核心配置：
 
 - **服务器地址**：面板的完整 URL（如 `https://now.example.com` 或 `http://192.168.1.10:3000`），不带尾部斜杠和路径
 - **Token**：`DEVICE_TOKEN_N` 四段格式里的**第一段**（不是整条！只是冒号前那段随机串）
@@ -93,8 +108,11 @@ docker compose up -d
 | Windows | 双击 exe 弹设置窗 → 填地址和 Token → 点「测试连接」验证 → 保存并启动。常驻系统托盘 |
 | macOS | 首次运行弹设置窗，同上。若无头环境/托盘崩溃，config 里 `enable_tray=false` |
 | Android | 装 APK → 打开 App 配置地址和 Token → **去「状态」页把权限体检项逐个点绿**（应用识别要开无障碍，保活要开自启动）。装完必须手动打开一次 App，否则系统不给它运行 |
+| iOS / iPadOS（本 fork） | **没有 App 可装**，iOS 不允许后台读取前台应用。用「快捷指令 → 自动化 → App 已打开 / 已关闭」触发 `POST /api/report`，逐步搭建方法见 [docs/ios-shortcuts.md](docs/ios-shortcuts.md)。只有建了自动化的 App 会上报。请求体建议带 `timestamp`（ISO 8601），用于纠正乱序到达的事件 |
 
 ## 部署后自检清单（必须跑）
+
+> 容器名：路径 A 是 `live-dashboard`；**路径 B（compose）是 `live_dashboard`（下划线）**。下面命令按路径 A 写，走路径 B 时把名字换掉。
 
 ```bash
 # 1. 容器活着且没重启循环
@@ -111,6 +129,7 @@ docker logs live-dashboard 2>&1 | grep "Loaded"   # 应显示 Loaded N device to
 
 # 5. Agent 配好后：设备出现且在线
 curl -s http://localhost:3000/api/current | grep is_online   # 对应设备 is_online 应为 1
+#    iOS：先在手机上打开一个已建自动化的 App，再查；没打开过任何 App 时离线是正常的
 ```
 
 5 条全过才算部署完成。任何一条不过，去下面的排查表找对应条目。
@@ -131,11 +150,17 @@ curl -s http://localhost:3000/api/current | grep is_online   # 对应设备 is_o
 | Windows agent 报 config.json not found | 看 exe 所在目录 | 直接双击 exe 会弹设置窗自动生成 config；如果是命令行启动，确保工作目录在 exe 旁（issue #8，新版已修） |
 | 时间轴日期错位（差 8 小时） | — | 前端自动带时区参数，无需配置；若自建客户端调 API，给 `/api/timeline` 传 `tz` 参数（分钟偏移，东八区 = `-480`） |
 | frp 内网穿透该穿哪个端口 | — | 3000（或用户自改的宿主机映射端口）（issue #38） |
+| iOS 的 token 不生效（`Loaded` 数量少了，或 iPhone 上报 401） | `docker logs` 看 `Loaded`；确认镜像来源 | 本 fork。用的是上游镜像或没 rebuild 的旧镜像，不认识 `ios`。用本仓库 `docker compose up -d --build` |
+| iPhone 上报后面板仍显示离线 | 手动 curl `/api/report`，body 只放 `{"app_id":"测试"}` | 本 fork。curl 成功 → 快捷指令配错（URL、Bearer 头、JSON 字段名）；自动化要选「立即运行」，否则需手动确认才会执行 |
+| iOS 玩着游戏，面板却显示离线 | — | 本 fork，预期行为：iOS 没有心跳，超过 `IOS_IDLE_MINUTES`（默认 60）没有新事件就判离线。关掉 App 后时间线会按真实时长补齐（不超过 `IOS_MAX_SESSION_MINUTES`）。需要更长可调大该变量 |
+| iOS 上报的 `timestamp` 好像没生效 | 看手机时间是否准确 | 只接受与服务器时间相差 ±5 分钟内的 ISO 8601 字符串，超出或格式不对（如传了数字毫秒）时按服务器收到时间记录 |
+| 上报返回 `503`、`retryable: true` | `docker logs` 看具体错误 | 本 fork。数据库写入失败，已整体回滚，客户端重试即可；频繁出现时检查 `/data` 卷磁盘空间与权限 |
+| 在线人数总是 1 或很少 | 问用户前面是否套了 Cloudflare | 本 fork。套了 CF 时访客 IP 都是 CF 节点，设 `TRUSTED_IP_HEADER=cf-connecting-ip` |
 
 ## 禁止事项（AI 常见错误，明令禁止）
 
 1. **不要发明环境变量。** 上面的表就是全部。`SITE_DESCRIPTION`、`ADMIN_PASSWORD`、`API_KEY` 之类的变量不存在。
-2. **不要建议改源码来完成配置。** 显示名、文案、应用映射全部走环境变量和 `custom-mappings.json`，不需要动代码、不需要重新构建镜像。
+2. **不要建议改源码来完成配置。** 显示名、文案、应用映射全部走环境变量和 `custom-mappings.json`，不需要动代码。（本 fork 需要用仓库源码构建一次镜像，之后改配置同样不需要重新构建。）
 3. **不要跳过 `HASH_SECRET`** 或建议随便填 `123`。它保护的是用户窗口标题的隐私哈希，用足够长的随机串。
 4. **不要把 token 写进任何公开的地方**（前端代码、GitHub、截图）。token 等于该设备的上报凭证。
 5. **不要建议暴露 3000 端口到公网裸奔。** 公网部署一律 nginx/Caddy 反代 + HTTPS。
@@ -147,3 +172,6 @@ curl -s http://localhost:3000/api/current | grep is_online   # 对应设备 is_o
 带着 `docker logs live-dashboard` 的输出和复现步骤，去主仓提 issue：
 https://github.com/Monika-Dream/live-dashboard/issues
 （不要去 fork 仓库提，fork 都没开 issue 区。）
+
+**例外（本 fork）**：iOS / iPadOS 接入、`IOS_*` / `TRUSTED_IP_HEADER` 等本 fork 新增的功能，上游没有，
+**不要去主仓提 issue**，请直接告诉用户该问题属于本 fork，由用户自行处理。
