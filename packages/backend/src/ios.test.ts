@@ -5,13 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u"];
 
 // 路由模块在 import 时读取环境变量，必须先设置再动态 import
 process.env.DB_PATH = join(dir, "test.db");
 process.env.HASH_SECRET = "test-secret";
 process.env.IOS_IDLE_MINUTES = "30";
 process.env.IOS_MAX_SESSION_MINUTES = "240";
+process.env.IOS_MIN_SEGMENT_SECONDS = "30";
 DEVICES.forEach((d, i) => {
   process.env[`DEVICE_TOKEN_${i + 1}`] = `tok-${d}:dev-${d}:Dev ${d}:ios`;
 });
@@ -100,9 +101,13 @@ describe("iOS 会话", () => {
     await report("a", { app_id: "Maps", timestamp: iso(4000) });
     await report("a", { app_id: "Maps", offline: true, timestamp: iso(3000) });
     await report("a", { app_id: "Maps", timestamp: iso(2000) });
+    // 两次打开都入库（第一次只有 1 秒，被时间线宽容度隐藏）
+    const n = dbmod.db
+      .query("SELECT COUNT(*) AS n FROM activities WHERE device_id = 'dev-a' AND app_id = 'Maps'")
+      .get() as { n: number };
+    expect(n.n).toBe(2);
     const segs = await timeline("a");
-    expect(segs.length).toBe(2);
-    expect(segs[1]!.ended_at).toBeNull(); // 第二次会话进行中
+    expect(segs.at(-1)!.ended_at).toBeNull(); // 第二次会话进行中
   });
 
   test("重复的打开事件合并为一段", async () => {
@@ -162,7 +167,7 @@ describe("关闭事件匹配", () => {
 
   test("迟到的旧打开只补进历史，不覆盖当前状态", async () => {
     await report("h", { app_id: "B站", timestamp: iso(1_000) });
-    const late = await report("h", { app_id: "微信", timestamp: iso(3_000) });
+    const late = await report("h", { app_id: "微信", timestamp: iso(120_000) });
     expect(late.json.stale).toBe(true);
     expect((await deviceState("h"))!.app_id).toBe("B站");
     const segs = await timeline("h");
@@ -363,5 +368,45 @@ describe("多面板代理", () => {
     const res = await proxy("timeline");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
+  });
+});
+
+describe("时间线宽容度（30 秒）", () => {
+  const min = (m: number) => m * 60_000;
+
+  test("夹在同一 App 中间的短段被吸收，两侧合并", async () => {
+    insertRaw("r", "微信", iso(min(8)));
+    insertRaw("r", "B站", iso(min(3)));
+    insertRaw("r", "微信", iso(min(3) - 3_000)); // B站 只停留 3 秒
+    insertRaw("r", "__offline__", iso(min(1)));
+    const segs = await timeline("r");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["微信", 7]]);
+  });
+
+  test("一串连续短段同样吸收", async () => {
+    insertRaw("s", "微信", iso(min(10)));
+    insertRaw("s", "B站", iso(min(5)));
+    insertRaw("s", "QQ", iso(min(5) - 3_000));
+    insertRaw("s", "微信", iso(min(5) - 8_000));
+    insertRaw("s", "__offline__", iso(min(2)));
+    const segs = await timeline("s");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["微信", 8]]);
+  });
+
+  test("两侧不同 App 时只隐藏短段，不合并", async () => {
+    insertRaw("t", "微信", iso(min(10)));
+    insertRaw("t", "B站", iso(min(5)));
+    insertRaw("t", "原神", iso(min(5) - 5_000));
+    insertRaw("t", "__offline__", iso(min(1)));
+    const segs = await timeline("t");
+    expect(segs.map((s) => s.app_id)).toEqual(["微信", "原神"]);
+  });
+
+  test("进行中的短段保留（就是现在在用的 App）", async () => {
+    insertRaw("u", "微信", iso(min(5)));
+    insertRaw("u", "B站", iso(5_000));
+    const segs = await timeline("u");
+    expect(segs.map((s) => s.app_id)).toEqual(["微信", "B站"]);
+    expect(segs[1]!.ended_at).toBeNull();
   });
 });

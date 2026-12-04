@@ -8,7 +8,12 @@ import type { ActivityRecord, TimelineSegment } from "../types";
 import { getConfiguredDeviceIds, isConfiguredDeviceId } from "../middleware/auth";
 import { getUtcDayRange, parseTimezoneOffset } from "../services/date-range";
 import { resolveAppMeta } from "../services/app-mapper";
-import { IOS_IDLE_MS, IOS_MAX_SESSION_MS, isOfflineMarker } from "../services/ios";
+import {
+  IOS_IDLE_MS,
+  IOS_MAX_SESSION_MS,
+  IOS_MIN_SEGMENT_MS,
+  isOfflineMarker,
+} from "../services/ios";
 
 export function handleTimeline(url: URL): Response {
   const date = url.searchParams.get("date");
@@ -94,11 +99,6 @@ export function handleTimeline(url: URL): Response {
   }
 
   // 先按完整会话算出每段的 [startMs, endMs]，裁剪放到最后
-  interface Span {
-    seg: TimelineSegment;
-    startMs: number;
-    endMs: number;
-  }
   const nowMs = Date.now();
   const spans: Span[] = [];
   // iOS：每个设备最后一个输出段，用于合并相邻同应用段（重复的"打开"事件）
@@ -152,6 +152,7 @@ export function handleTimeline(url: URL): Response {
     const span: Span = {
       startMs,
       endMs,
+      platform: a.platform,
       seg: {
         app_name: appName,
         app_id: a.app_id,
@@ -168,10 +169,12 @@ export function handleTimeline(url: URL): Response {
     if (a.platform === "ios") lastIosSpan.set(a.device_id, span);
   }
 
+  const visibleSpans = IOS_MIN_SEGMENT_MS > 0 ? absorbShortIosSpans(spans, IOS_MIN_SEGMENT_MS) : spans;
+
   // 按当天 [dayStart, dayEnd) 裁剪：完全落在当天之外的段丢弃，
   // 跨界的段把起止截到日界线上，时长按截后的区间计算。
   const segments: TimelineSegment[] = [];
-  for (const { seg, startMs, endMs } of spans) {
+  for (const { seg, startMs, endMs } of visibleSpans) {
     if (startMs >= dayEndMs) continue; // 明天的段（补读的相邻事件）
     if (startMs < dayStartMs && endMs <= dayStartMs) continue; // 昨天就结束了
     const clipStart = Math.max(startMs, dayStartMs);
@@ -199,4 +202,53 @@ export function handleTimeline(url: URL): Response {
   }
 
   return Response.json({ date, segments, summary });
+}
+
+interface Span {
+  seg: TimelineSegment;
+  startMs: number;
+  endMs: number;
+  platform: string;
+}
+
+/**
+ * iOS 时间线宽容度：短于 minMs 的已结束段不单独显示；若它（或一串连续的短段）
+ * 两侧是同一个 App 且首尾相接，两侧合并成一段。
+ *   微信 5分 → B站 3秒 → 微信 2分   ⇒   微信 7分
+ * 进行中的段（ended_at = null）即使很短也保留：那是"现在正在用"。
+ * 其他平台有心跳，原样返回。
+ */
+function absorbShortIosSpans(spans: Span[], minMs: number): Span[] {
+  const result: Span[] = [];
+  // 每台 iOS 设备：最后一个保留段，以及从它末尾开始、被短段连续覆盖到的位置
+  const lastKept = new Map<string, Span>();
+  const chainEnd = new Map<string, number | null>();
+
+  for (const span of spans) {
+    if (span.platform !== "ios") {
+      result.push(span);
+      continue;
+    }
+    const device = span.seg.device_id;
+    const chain = chainEnd.get(device) ?? null;
+    const isShort = span.seg.ended_at !== null && span.endMs - span.startMs < minMs;
+
+    if (isShort) {
+      chainEnd.set(device, chain !== null && span.startMs === chain ? span.endMs : null);
+      continue;
+    }
+
+    const prev = lastKept.get(device);
+    if (prev && prev.seg.app_id === span.seg.app_id && chain !== null && span.startMs === chain) {
+      prev.endMs = span.endMs;
+      prev.seg.ended_at = span.seg.ended_at;
+      chainEnd.set(device, span.endMs);
+      continue;
+    }
+
+    result.push(span);
+    lastKept.set(device, span);
+    chainEnd.set(device, span.endMs);
+  }
+  return result;
 }

@@ -37,6 +37,24 @@ export const IOS_MAX_SESSION_MINUTES = Math.max(
 export const IOS_MAX_SESSION_MS = IOS_MAX_SESSION_MINUTES * 60 * 1000;
 
 /**
+ * 时间线宽容度（秒）：iOS 短于此时长的已结束段不单独显示，前后同一 App 时合并。
+ * 快速切换（微信 → B站 3 秒 → 微信）不再留下碎片。只影响时间线展示，原始记录不动。
+ * 设为 0 关闭。
+ */
+function parseSeconds(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) {
+    console.warn(`[ios] ${name}="${raw}" 非法，使用默认 ${fallback}`);
+    return fallback;
+  }
+  return Math.min(Math.floor(n), 3600);
+}
+export const IOS_MIN_SEGMENT_SECONDS = parseSeconds("IOS_MIN_SEGMENT_SECONDS", 30);
+export const IOS_MIN_SEGMENT_MS = IOS_MIN_SEGMENT_SECONDS * 1000;
+
+/**
  * 离线标记的 app_id。写入 activities 表仅用于给时间线上一段"封口"，
  * 对外接口（时间线 segments、recent_activities）一律过滤掉。
  */

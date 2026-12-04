@@ -61,7 +61,7 @@ docker compose up -d --build   # 本 fork：--build 用仓库源码构建，不�
 ```
 
 > 本 fork 的 `docker-compose.yml` 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6`、`IOS_IDLE_MINUTES`、
-> `IOS_MAX_SESSION_MINUTES`、`TRUSTED_IP_HEADER`。第 7 台及以上设备需按下面的提示自行加透传。
+> `IOS_MAX_SESSION_MINUTES`、`IOS_MIN_SEGMENT_SECONDS`、`TRUSTED_IP_HEADER`。第 7 台及以上设备需按下面的提示自行加透传。
 
 > ⚠️ compose 的 `environment:` 段只透传它列出的变量。如果你要用一个本文件环境变量表里有、
 > 但 compose 文件里没列的变量，必须先在 compose 的 `environment:` 段加上 `- 变量名=${变量名}`，
@@ -93,6 +93,7 @@ docker compose up -d --build   # 本 fork：--build 用仓库源码构建，不�
 | `REQUIRE_EXPLICIT_CONSENT` | 否 | 设 `1` 后设备必须先 POST `/api/consent` 才能上报，默认关 |
 | `IOS_IDLE_MINUTES` | 否 | 本 fork。iOS 没收到 App 关闭事件时，多少分钟后判离线、该段按多少分钟结算。默认 `60`，范围 1–1440 |
 | `IOS_MAX_SESSION_MINUTES` | 否 | 本 fork。iOS 收到关闭事件时，单次会话按真实时长计入的上限。默认 `240`，不小于 `IOS_IDLE_MINUTES` |
+| `IOS_MIN_SEGMENT_SECONDS` | 否 | 本 fork。iOS 时间线宽容度：短于此秒数的已结束段不单独显示，前后同一 App 时合并。默认 `30`，`0` 关闭，上限 3600 |
 | `TRUSTED_IP_HEADER` | 否 | 本 fork。访客 IP 取自哪个请求头（只影响在线人数）。默认留空：公网直连用对端地址，经内网反代取 `X-Forwarded-For` 最右一项。**前面套了 Cloudflare 时设为 `cf-connecting-ip`** |
 | `PORT` / `DB_PATH` / `STATIC_DIR` | 否 | 默认 `3000` / `/data/live-dashboard.db` / 镜像内置，一般不动 |
 

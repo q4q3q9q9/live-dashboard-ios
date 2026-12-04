@@ -15,6 +15,8 @@ DEVICE_TOKEN_4=随机token4:my-ipad:我的iPad:ios
 IOS_IDLE_MINUTES=60
 # 可选：收到关闭事件时，单次会话按真实时长计入的上限，默认 240
 IOS_MAX_SESSION_MINUTES=240
+# 可选：时间线宽容度，短于多少秒的段不单独显示，默认 30，设 0 关闭
+IOS_MIN_SEGMENT_SECONDS=30
 ```
 
 > 仓库自带的 compose 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6`、`IOS_IDLE_MINUTES` 和 `IOS_MAX_SESSION_MINUTES`；
@@ -29,6 +31,7 @@ IOS_MAX_SESSION_MINUTES=240
 | 时间线 | 间隔 > 2 分钟视为离开，该段记 1 分钟 | 以关闭事件结束：按真实时长计入，上限 `IOS_MAX_SESSION_MINUTES`；<br>没有关闭事件（切到别的 App 或之后再无事件）：`IOS_IDLE_MINUTES` 内整段计入，超出按该值封顶 |
 | 去重 | 10 秒窗口去重 | 不去重（每次打开都是会话边界），相邻同应用段合并 |
 | 跨午夜 | 按日界线切分 | 同左（如 23:55 打开、00:05 关闭，两天各记 5 分钟） |
+| 快速切换 | — | 短于 `IOS_MIN_SEGMENT_SECONDS`（默认 30 秒）的已结束段不显示；前后是同一 App 时合并（微信 → B站 3 秒 → 微信 ⇒ 一整段微信）。只影响时间线，面板「当前在用」立即更新，原始记录不删 |
 
 ## 2. 上报接口
 
