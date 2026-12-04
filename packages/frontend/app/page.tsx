@@ -141,13 +141,24 @@ function HomeInner() {
     return [...list].sort((left, right) => left.device_id.localeCompare(right.device_id));
   }, [current?.devices]);
 
+  // 打开网页（或切换面板）时只选一次默认焦点，之后固定，不随轮询跳动。
+  // 列表顺序不变，焦点落在"最近有上报"的设备上：在线设备优先（iOS 没有心跳，
+  // 正在用的 iPhone 的 last_seen_at 可能比刚关机的电脑还早），其次比最后上报时间。
+  // 已选中的设备不在当前列表里（切换面板时旧数据残留、设备被移除）也要重选。
+  useEffect(() => {
+    if (devices.length === 0) return;
+    if (selectedDeviceId && devices.some((d) => d.device_id === selectedDeviceId)) return;
+    const focus = pickFocusDevice(devices);
+    if (focus) setSelectedDeviceId(focus.device_id);
+  }, [devices, selectedDeviceId]);
+
   const selectedDevice = useMemo(() => {
     if (devices.length === 0) return undefined;
     if (selectedDeviceId) {
       const found = devices.find((device) => device.device_id === selectedDeviceId);
       if (found) return found;
     }
-    return devices.find((device) => device.is_online === 1) || devices[0];
+    return pickFocusDevice(devices);
   }, [devices, selectedDeviceId]);
 
   const selectedDeviceIdResolved = selectedDevice?.device_id;
@@ -506,6 +517,30 @@ function DashboardOverviewCard({
       </div>
     </button>
   );
+}
+
+function lastSeenMs(device: DeviceState): number {
+  const ms = device.last_seen_at ? new Date(device.last_seen_at).getTime() : NaN;
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/** 默认焦点：在线设备里最近上报的；全部离线则取最近上报的。 */
+function pickFocusDevice(devices: DeviceState[]): DeviceState | undefined {
+  let best: DeviceState | undefined;
+  for (const device of devices) {
+    if (!best) {
+      best = device;
+      continue;
+    }
+    const online = device.is_online === 1;
+    const bestOnline = best.is_online === 1;
+    if (online !== bestOnline) {
+      if (online) best = device;
+      continue;
+    }
+    if (lastSeenMs(device) > lastSeenMs(best)) best = device;
+  }
+  return best;
 }
 
 function DeviceOverview({ devices }: { devices: DeviceState[] }) {
