@@ -224,3 +224,24 @@ function sanitizeLabel(label?: string): string | undefined {
   const cleaned = label.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 64);
   return cleaned || undefined;
 }
+
+/** 私密应用对外统一使用的 app_id */
+export const SECRET_APP_ID = "private";
+
+/**
+ * 对外输出用的应用字段。私密应用的 app_id / display_title 一律抹掉——
+ * 不依赖写库时是否已匿名：升级前落库的历史记录、以及之后才加入私密规则的应用，
+ * 库里可能还是原始包名 / bundle id。
+ */
+export function toPublicApp(
+  appId: string,
+  platform: string,
+  storedName?: string,
+  displayTitle?: string
+): { app_id: string; app_name: string; status_text: string; display_title: string } {
+  const { appName, statusText } = resolveAppMeta(appId, platform, storedName);
+  if (appName === SECRET_APP_NAME) {
+    return { app_id: SECRET_APP_ID, app_name: appName, status_text: statusText, display_title: "" };
+  }
+  return { app_id: appId, app_name: appName, status_text: statusText, display_title: displayTitle ?? "" };
+}

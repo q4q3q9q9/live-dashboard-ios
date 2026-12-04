@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -51,6 +51,7 @@ afterAll(() => {
 });
 
 const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
+const min = (m: number) => m * 60_000;
 
 function post(path: string, device: string, body: unknown) {
   return new Request(`http://local${path}`, {
@@ -164,11 +165,11 @@ describe("关闭事件匹配", () => {
     expect(own.json.offline).toBe(true);
   });
 
-  test("同一 App 重开后，早于新会话的迟到关闭被忽略", async () => {
+  test("同一 App 重开后，迟到的旧关闭只补历史，不把新会话打成离线", async () => {
     await report("g", { app_id: "Maps", timestamp: iso(10_000) });
     await report("g", { app_id: "Maps", timestamp: iso(2_000) }); // 重开先到
     const late = await report("g", { app_id: "Maps", offline: true, timestamp: iso(8_000) });
-    expect(late.json.ignored).toBe(true);
+    expect(late.json.closed).toBe(true); // 封口的是第一次会话
     expect((await deviceState("g"))!.is_online).toBe(1);
   });
 
@@ -242,7 +243,8 @@ describe("长会话（超过离线超时）", () => {
     await report("l", { app_id: "原神" });
     ageSession("l", 50);
     const close = await report("l", { app_id: "原神", offline: true });
-    expect(close.json.offline).toBe(true);
+    expect(close.json.closed).toBe(true); // 设备已因超时离线，只补时长
+    expect(close.json.ignored).toBeUndefined();
     const segs = await timeline("l");
     expect(segs.map((s) => s.duration_minutes)).toEqual([50]);
   });
@@ -326,9 +328,18 @@ describe("多面板代理", () => {
           // 跨主机跳转（127.0.0.1 → localhost 视为不同主机名）
           return Response.redirect(`http://localhost:${internal.port}/admin`, 302);
         }
-        if (path === "/api/health-data") {
-          // 同主机跳转（模拟 http→https 升级这类），应被跟随
-          return Response.redirect(`http://127.0.0.1:${upstream.port}/api/timeline`, 301);
+        const q = new URL(req.url).searchParams;
+        if (path === "/api/health-data" && !q.has("v")) {
+          // 同源、同路径（只补了查询参数）→ 应跟随
+          return Response.redirect(`http://127.0.0.1:${upstream.port}/api/health-data?v=1`, 301);
+        }
+        if (path === "/api/timeline" && q.get("hop") === "path") {
+          // 同主机但换路径 → 拒绝
+          return Response.redirect(`http://127.0.0.1:${upstream.port}/admin`, 302);
+        }
+        if (path === "/api/timeline" && q.get("hop") === "port") {
+          // 同主机同路径但换端口（同机其他服务）→ 拒绝
+          return Response.redirect(`http://127.0.0.1:${internal.port}/api/timeline`, 302);
         }
         if (path === "/api/config") {
           // 无 content-length 的流式大响应
@@ -355,7 +366,7 @@ describe("多面板代理", () => {
   const proxy = (endpoint: string) =>
     handleProxy(new URL(`http://local/api/proxy?dashboard_id=friend&endpoint=${endpoint}`));
 
-  test("跟随同主机重定向（好友面板 http→https 升级）", async () => {
+  test("跟随同源、同路径的重定向", async () => {
     const res = await proxy("health-data");
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ ok: true });
@@ -379,7 +390,6 @@ describe("多面板代理", () => {
 });
 
 describe("时间线宽容度（30 秒）", () => {
-  const min = (m: number) => m * 60_000;
 
   test("夹在同一 App 中间的短段被吸收，两侧合并", async () => {
     insertRaw("r", "微信", iso(min(8)));
@@ -424,5 +434,123 @@ describe("自定义应用映射", () => {
     const dev = await deviceState("q");
     expect(dev!.app_name).toBe("改名成功");
     expect(dev!.status_text).toBe("正在测试喵~");
+  });
+});
+
+describe("代理重定向收紧", () => {
+  let upstream: ReturnType<typeof Bun.serve>;
+  let other: ReturnType<typeof Bun.serve>;
+  let otherHit = false;
+  beforeAll(() => {
+    other = Bun.serve({ port: 0, fetch() { otherHit = true; return Response.json({ leaked: true }); } });
+    upstream = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const u = new URL(req.url);
+        if (u.pathname === "/api/current") return Response.redirect(`http://127.0.0.1:${upstream.port}/admin`, 302);
+        if (u.pathname === "/api/timeline") return Response.redirect(`http://127.0.0.1:${other.port}/api/timeline`, 302);
+        return Response.json({ ok: true });
+      },
+    });
+    process.env.EXTERNAL_DASHBOARDS = JSON.stringify([
+      { id: "f2", name: "F2", url: `http://127.0.0.1:${upstream.port}` },
+    ]);
+  });
+  afterAll(() => {
+    upstream?.stop(true);
+    other?.stop(true);
+    delete process.env.EXTERNAL_DASHBOARDS;
+  });
+  const proxy = (endpoint: string) =>
+    handleProxy(new URL(`http://local/api/proxy?dashboard_id=f2&endpoint=${endpoint}`));
+
+  test("同主机换路径被拒绝", async () => {
+    expect((await proxy("current")).status).toBe(502);
+  });
+  test("同主机换端口（同机其他服务）被拒绝", async () => {
+    expect((await proxy("timeline")).status).toBe(502);
+    expect(otherHit).toBe(false);
+  });
+});
+
+describe("私密应用：历史数据与真实 bundle id", () => {
+  test("升级前落库的原始 ID 在所有公开接口中都被匿名", async () => {
+    // 模拟旧版本写入：app_id 原样落库
+    insertRaw("v", "com.8bit.bitwarden", iso(min(5)));
+    dbmod.db.run(`INSERT INTO device_states (device_id, device_name, platform, app_id, app_name,
+      display_title, last_seen_at, extra, is_online)
+      VALUES ('dev-v', 'Dev v', 'ios', 'com.8bit.bitwarden', 'com.8bit.bitwarden', '某标题', ?, '{}', 1)`,
+      [new Date().toISOString()]);
+    const cur = await current();
+    const segs = await timeline("v");
+    const all = JSON.stringify({ cur, segs }).toLowerCase();
+    expect(all).not.toContain("bitwarden");
+    expect(cur.devices.find((d) => d.device_id === "dev-v")!.app_id).toBe("private");
+    expect(segs[0]!.app_id).toBe("private");
+  });
+
+  test("启动清理把库里的原始 ID 改写为 private", async () => {
+    const { scrubPrivateAppIds } = await import("./services/scrub-private");
+    const r = scrubPrivateAppIds();
+    expect(r.activities).toBeGreaterThan(0);
+    expect(r.deviceStates).toBeGreaterThan(0);
+    const left = dbmod.db
+      .query("SELECT COUNT(*) AS n FROM activities WHERE lower(app_id) LIKE '%bitwarden%'")
+      .get() as { n: number };
+    expect(left.n).toBe(0);
+  });
+
+  test("App Store 核实过的真实 bundle id 全部匿名", async () => {
+    const { KNOWN_SECRET_BUNDLE_IDS } = await import("./services/privacy-tiers");
+    for (const id of KNOWN_SECRET_BUNDLE_IDS) {
+      await report("w", { app_id: id });
+      const dev = await deviceState("w");
+      expect([id, dev!.app_id, dev!.app_name]).toEqual([id, "private", "私密应用"]);
+    }
+  });
+});
+
+describe("事件顺序与重试", () => {
+  test("同一秒「关 A、开 B」：B 的时长不丢（B 先到或后到都一样）", async () => {
+    for (const [dev, bFirst] of [["x", false], ["y", true]] as const) {
+      const t0 = iso(4 * 60_000);
+      const t1 = new Date(Date.now() - 3 * 60_000).toISOString().replace(/\.\d{3}Z$/, ".000Z");
+      await report(dev, { app_id: "A", timestamp: t0 });
+      if (bFirst) {
+        await report(dev, { app_id: "B", timestamp: t1 });
+        await report(dev, { app_id: "A", offline: true, timestamp: t1 });
+      } else {
+        await report(dev, { app_id: "A", offline: true, timestamp: t1 });
+        await report(dev, { app_id: "B", timestamp: t1 });
+      }
+      await report(dev, { app_id: "B", offline: true, timestamp: iso(60_000) });
+      const segs = await timeline(dev);
+      expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["A", 1], ["B", 2]]);
+    }
+  });
+
+  test("关闭后重试旧的打开请求：不复活、不重复入库", async () => {
+    const t = iso(2 * 60_000);
+    await report("z", { app_id: "Books", timestamp: t });
+    await report("z", { app_id: "Books", offline: true, timestamp: iso(60_000) });
+    const retry = await report("z", { app_id: "Books", timestamp: t });
+    expect(retry.json.duplicate).toBe(true);
+    expect((await deviceState("z"))!.is_online).toBe(0);
+    const n = dbmod.db
+      .query("SELECT COUNT(*) AS n FROM activities WHERE device_id = 'dev-z' AND app_id = 'Books'")
+      .get() as { n: number };
+    expect(n.n).toBe(1);
+  });
+
+  test("下一个 App 先到、上一个的关闭后到：上一段按真实时长补齐", async () => {
+    await report("aa", { app_id: "Maps", timestamp: iso(4 * 60_000) });
+    ageSession("aa", 90); // Maps 已经开了 94 分钟（设备也因超时离线）
+    await report("aa", { app_id: "Safari", timestamp: iso(1_000) });
+    const late = await report("aa", { app_id: "Maps", offline: true, timestamp: iso(2_000) });
+    expect(late.json.closed).toBe(true);
+    const dev = await deviceState("aa");
+    expect([dev!.app_id, dev!.is_online]).toEqual(["Safari", 1]); // 当前状态不受影响
+    const maps = (await timeline("aa")).find((s) => s.app_id === "Maps")!;
+    expect(maps.duration_minutes).toBe(94); // 不是默认的 30（测试中 IDLE=30）
   });
 });

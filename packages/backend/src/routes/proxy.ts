@@ -24,13 +24,27 @@ const MAX_UPSTREAM_BYTES = 1_048_576;
 const MAX_REDIRECTS = 3;
 
 /**
- * 手动跟随重定向，只允许停留在配置的同一主机名上（典型场景：好友面板填的
- * http:// 被 Caddy 301 到 https://）。跨主机的跳转一律拒绝——上游不受本机
- * 控制，一个 302 就能把请求引向内网地址（NAS 管理页、路由器等）再原样转发。
+ * 手动跟随重定向，只允许两种跳转（路径必须保持不变，即仍是白名单里的那个 API）：
+ *   1. 同源（协议 + 主机 + 端口都相同），例如只是补了查询参数；
+ *   2. 标准的 http → https 升级：同一主机名，http 默认端口 80 → https 默认端口 443
+ *      （典型场景：好友面板填的 http:// 被 Caddy 301 到 https://）。
+ * 其余一律拒绝：跨主机、换端口（同一台机器上的其他服务）、换路径、https 降级到 http。
+ * 上游不受本机控制，宽松的跟随会让公开代理转发配置范围以外的内容。
  * 返回 null 表示被拒绝的重定向。
  */
+function isAllowedRedirect(from: URL, to: URL): boolean {
+  if (to.pathname !== from.pathname) return false;
+  if (to.origin === from.origin) return true;
+  return (
+    from.protocol === "http:" &&
+    to.protocol === "https:" &&
+    to.hostname === from.hostname &&
+    (from.port === "" || from.port === "80") &&
+    (to.port === "" || to.port === "443")
+  );
+}
+
 async function fetchSameHost(targetUrl: string): Promise<Response | null> {
-  const host = new URL(targetUrl).hostname;
   let url = targetUrl;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const res = await fetch(url, {
@@ -50,9 +64,7 @@ async function fetchSameHost(targetUrl: string): Promise<Response | null> {
     } catch {
       return null;
     }
-    if (next.hostname !== host || (next.protocol !== "https:" && next.protocol !== "http:")) {
-      return null;
-    }
+    if (!isAllowedRedirect(new URL(url), next)) return null;
     url = next.toString();
   }
   return null;

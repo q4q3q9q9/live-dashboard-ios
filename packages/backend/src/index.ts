@@ -14,9 +14,17 @@ import { injectSiteConfig } from "./services/site-config";
 import { cleanupUnconfiguredDeviceData } from "./db";
 import { getConfiguredDeviceIds } from "./middleware/auth";
 import { resolveClientIp } from "./services/client-ip";
+import { scrubPrivateAppIds } from "./services/scrub-private";
 
 // Start scheduled cleanup tasks (import triggers setInterval registration)
 import "./services/cleanup";
+
+const scrubbed = scrubPrivateAppIds();
+if (scrubbed.activities + scrubbed.deviceStates > 0) {
+  console.log(
+    `[privacy] 已匿名化残留的私密应用原始标识：activities=${scrubbed.activities}, device_states=${scrubbed.deviceStates}`
+  );
+}
 
 const configuredDeviceIds = getConfiguredDeviceIds();
 if (configuredDeviceIds.length > 0) {

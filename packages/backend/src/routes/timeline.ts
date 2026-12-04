@@ -7,7 +7,7 @@ import {
 import type { ActivityRecord, TimelineSegment } from "../types";
 import { getConfiguredDeviceIds, isConfiguredDeviceId } from "../middleware/auth";
 import { getUtcDayRange, parseTimezoneOffset } from "../services/date-range";
-import { resolveAppMeta } from "../services/app-mapper";
+import { toPublicApp } from "../services/app-mapper";
 import {
   IOS_IDLE_MS,
   IOS_MAX_SESSION_MS,
@@ -63,8 +63,15 @@ export function handleTimeline(url: URL): Response {
     if (prev) activities.push(prev);
     if (next) activities.push(next);
   }
-  // ISO 字符串（统一 toISOString 生成）按字典序即时间序；sort 稳定
-  activities.sort((x, y) => (x.started_at < y.started_at ? -1 : x.started_at > y.started_at ? 1 : 0));
+  // 与数据库查询同一套顺序（见 db.ts EVENT_ORDER_ASC）：started_at → 同一时刻
+  // 关闭先于打开 → 写入顺序。ISO 字符串（统一 toISOString 生成）按字典序即时间序。
+  activities.sort((x, y) => {
+    if (x.started_at !== y.started_at) return x.started_at < y.started_at ? -1 : 1;
+    const xm = isOfflineMarker(x.app_id) ? 0 : 1;
+    const ym = isOfflineMarker(y.app_id) ? 0 : 1;
+    if (xm !== ym) return xm - ym;
+    return (x.id ?? 0) - (y.id ?? 0);
+  });
 
   activities = activities.filter((activity) => isConfiguredDeviceId(activity.device_id));
 
@@ -108,7 +115,8 @@ export function handleTimeline(url: URL): Response {
     if (!a) continue;
     // 离线标记只用来给上一段封口（已通过 nextStartedAt 生效），本身不成段
     if (isOfflineMarker(a.app_id)) continue;
-    const { appName, statusText } = resolveAppMeta(a.app_id, a.platform, a.app_name);
+    // 私密应用对外统一为 private（历史数据可能仍是原始 ID）；合并也按对外 ID 进行
+    const pub = toPublicApp(a.app_id, a.platform, a.app_name, a.display_title);
     let endedAt = nextStartedAt[i] ?? null;
 
     const startMs = new Date(a.started_at).getTime();
@@ -142,7 +150,7 @@ export function handleTimeline(url: URL): Response {
     // iOS：与上一段同应用且首尾相接（中间没有关闭/离线）→ 合并成一段
     if (a.platform === "ios") {
       const prev = lastIosSpan.get(a.device_id);
-      if (prev && prev.seg.app_id === a.app_id && prev.seg.ended_at === a.started_at) {
+      if (prev && prev.seg.app_id === pub.app_id && prev.seg.ended_at === a.started_at) {
         prev.seg.ended_at = endedAt;
         prev.endMs = endMs;
         continue;
@@ -154,10 +162,10 @@ export function handleTimeline(url: URL): Response {
       endMs,
       platform: a.platform,
       seg: {
-        app_name: appName,
-        app_id: a.app_id,
-        status_text: statusText,
-        display_title: a.display_title || "",
+        app_name: pub.app_name,
+        app_id: pub.app_id,
+        status_text: pub.status_text,
+        display_title: pub.display_title,
         started_at: a.started_at,
         ended_at: endedAt,
         duration_minutes: 0,

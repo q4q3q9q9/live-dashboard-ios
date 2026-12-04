@@ -256,15 +256,37 @@ const SECRET_ID_TOKENS = new Set([
 ]);
 const SECRET_ID_PATTERNS = [/password/, /authenticator/, /^keepass/, /bank(ing)?$/];
 
+// 已在 App Store 核实过的真实 iOS bundle id（itunes.apple.com/lookup?bundleId=…），
+// 精确命中，且作为回归测试用例。切段规则覆盖不到的写法补在这里。
+export const KNOWN_SECRET_BUNDLE_IDS: readonly string[] = [
+  "com.8bit.bitwarden", // Bitwarden
+  "com.1password.1password", // 1Password
+  "me.proton.pass.ios", // Proton Pass（切段为 proton / pass，单段都不命中）
+  "com.lastpass.ilastpass", // LastPass
+  "com.google.Authenticator", // Google Authenticator
+  "com.microsoft.azureauthenticator", // Microsoft Authenticator
+  "com.authy", // Twilio Authy
+  "com.cmbchina.MPBBank", // 招商银行
+];
+const knownSecretBundleIds = new Set(KNOWN_SECRET_BUNDLE_IDS.map((id) => id.toLowerCase()));
+
+function segmentIsSecret(seg: string): boolean {
+  return SECRET_ID_TOKENS.has(seg) || SECRET_ID_PATTERNS.some((re) => re.test(seg));
+}
+
 export function isSecretIdentifier(appId: string): boolean {
   if (!appId) return false;
   const lower = appId.trim().toLowerCase();
-  if (secretApps.has(lower)) return true;
+  if (secretApps.has(lower) || knownSecretBundleIds.has(lower)) return true;
   // 只有像标识的输入才切段（含 . - _ 且无空白），避免误伤普通显示名
   if (!/[._-]/.test(lower) || /\s/.test(lower)) return false;
-  return lower
-    .split(/[._-]+/)
-    .some((seg) => SECRET_ID_TOKENS.has(seg) || SECRET_ID_PATTERNS.some((re) => re.test(seg)));
+  const segs = lower.split(/[._-]+/).filter(Boolean);
+  if (segs.some(segmentIsSecret)) return true;
+  // 相邻两段拼接再匹配：品牌名被点号拆开的情况（me.proton.pass.ios → protonpass）
+  for (let i = 0; i + 1 < segs.length; i++) {
+    if (segmentIsSecret(segs[i]! + segs[i + 1]!)) return true;
+  }
+  return false;
 }
 
 // HIDE — download / cloud / remote / meeting

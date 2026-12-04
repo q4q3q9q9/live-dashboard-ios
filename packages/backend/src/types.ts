@@ -33,6 +33,7 @@ export interface ActivityRecord {
   display_title: string;
   started_at: string;
   created_at: string;
+  match_key?: string; // server-only, never exposed
 }
 
 export interface DeviceState {
@@ -49,6 +50,7 @@ export interface DeviceState {
   extra: string; // JSON string
   match_key?: string; // server-only, never exposed
   opened_at?: string; // server-only, never exposed
+  closed_at?: string; // server-only, never exposed
 }
 
 export interface TimelineSegment {

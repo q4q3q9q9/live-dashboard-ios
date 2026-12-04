@@ -100,6 +100,18 @@ if (!columnExists("device_states", "opened_at")) {
   db.run("ALTER TABLE device_states ADD COLUMN opened_at TEXT DEFAULT ''");
 }
 
+// device_states.closed_at — 最近一次被接受的"关闭"事件时间。早于它的"打开"
+// 属于已经关掉的会话（例如快捷指令重试一条旧的打开请求），不能让设备重新上线。
+if (!columnExists("device_states", "closed_at")) {
+  db.run("ALTER TABLE device_states ADD COLUMN closed_at TEXT DEFAULT ''");
+}
+
+// activities.match_key — 仅服务端使用的应用身份（同 device_states.match_key）。
+// 迟到的关闭事件要找回"它关的是哪一次打开"，私密应用对外都是 private，只能靠它。
+if (!columnExists("activities", "match_key")) {
+  db.run("ALTER TABLE activities ADD COLUMN match_key TEXT DEFAULT ''");
+}
+
 // ── Health records table ──
 
 db.run(`
@@ -169,6 +181,34 @@ export const insertActivity = db.prepare(`
   ON CONFLICT(device_id, app_id, title_hash, time_bucket) DO NOTHING
 `);
 
+// iOS 事件（打开 / 关闭标记）写入：带 match_key。每条都是会话边界，title_hash 由调用方给唯一值
+export const insertIosEvent = db.prepare(`
+  INSERT INTO activities (device_id, device_name, platform, app_id, app_name, window_title, display_title, title_hash, time_bucket, started_at, match_key)
+  VALUES (?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?)
+`);
+
+// 事件的确定顺序（所有读取处一致）：started_at → 同一时刻"关闭"先于"打开" → 写入顺序。
+// 同一秒内"关 A、开 B"是切换 App 的正常情况，顺序不定会让 B 整段丢失。
+export const EVENT_ORDER_ASC = "started_at ASC, (app_id = '__offline__') DESC, id ASC";
+export const EVENT_ORDER_DESC = "started_at DESC, (app_id = '__offline__') ASC, id DESC";
+
+/** 某设备严格早于 ts 的最近一条事件（关闭事件找它对应的打开） */
+export const getEventBefore = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at < ?
+  ORDER BY ${EVENT_ORDER_DESC} LIMIT 1
+`);
+
+/** 同一时刻、同一应用、同类（打开 / 关闭）的事件是否已存在——用于重试幂等 */
+export const findSameEvent = db.prepare(`
+  SELECT id FROM activities
+  WHERE device_id = ? AND started_at = ? AND match_key = ? AND (app_id = '__offline__') = ?
+  LIMIT 1
+`);
+
+export const setDeviceClosedAt = db.prepare(`
+  UPDATE device_states SET closed_at = ? WHERE device_id = ?
+`);
+
 export const upsertDeviceState = db.prepare(`
   INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title, display_title, last_seen_at, extra, match_key, opened_at, is_online)
   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
@@ -197,30 +237,25 @@ export const getRecentActivities = db.prepare(`
 export const getTimelineByRange = db.prepare(`
   SELECT * FROM activities
   WHERE started_at >= ? AND started_at < ?
-  ORDER BY started_at ASC
+  ORDER BY ${EVENT_ORDER_ASC}
 `);
 
 export const getTimelineByRangeAndDevice = db.prepare(`
   SELECT * FROM activities
   WHERE device_id = ? AND started_at >= ? AND started_at < ?
-  ORDER BY started_at ASC
+  ORDER BY ${EVENT_ORDER_ASC}
 `);
 
 // 参数：iOS 超时分钟数。iOS 只有事件触发上报、没有心跳，不能用 1 分钟超时。
-// 设备最近一条活动（判断当前会话是否已被显式关闭过）
-export const getLatestActivity = db.prepare(`
-  SELECT * FROM activities WHERE device_id = ? ORDER BY started_at DESC LIMIT 1
-`);
-
 // 时间线跨日：某设备在日界线之前的最后一条 / 之后的第一条事件
 export const getActivityBefore = db.prepare(`
   SELECT * FROM activities WHERE device_id = ? AND started_at < ?
-  ORDER BY started_at DESC LIMIT 1
+  ORDER BY ${EVENT_ORDER_DESC} LIMIT 1
 `);
 
 export const getActivityFrom = db.prepare(`
   SELECT * FROM activities WHERE device_id = ? AND started_at >= ?
-  ORDER BY started_at ASC LIMIT 1
+  ORDER BY ${EVENT_ORDER_ASC} LIMIT 1
 `);
 
 export const markOfflineDevices = db.prepare(`
