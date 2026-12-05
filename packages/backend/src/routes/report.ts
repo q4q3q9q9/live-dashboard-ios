@@ -10,12 +10,13 @@ import {
   hmacTitle,
   getDeviceState,
   findSameEvent,
+  getDedupedActivity,
   getFirstOpenFrom,
   setDeviceOffline,
   db,
 } from "../db";
 import { IOS_MAX_SESSION_MS, OFFLINE_MARKER_APP_ID, UNCONDITIONAL_CLOSE_KEY } from "../services/ios";
-import { SessionTracker, loadReplayAfter, loadReplayBefore } from "../services/sessions";
+import { SessionTracker, loadEventsAt, loadReplayAfter, loadReplayBefore } from "../services/sessions";
 import type { ActivityRecord, DeviceState } from "../types";
 import { invalidBody, isJsonObject } from "../services/body";
 
@@ -187,13 +188,33 @@ export async function handleReport(req: Request): Promise<Response> {
       return Response.json({ ok: true, duplicate: true });
     }
 
-    // 它关的是哪一次打开：把严格早于它的最近几条事件按时间顺序重放一遍，
-    // 再看这条关闭落在哪次打开上（与时间线同一套规则，见 services/sessions.ts）
-    const before = loadReplayBefore(device.device_id, startedAt);
+    // 它关的是哪一次打开：把早于它的事件、同一时刻已有的事件和它自己按时间顺序
+    // 重放一遍，看它落在哪次打开上（与时间线同一套规则，见 services/sessions.ts）。
+    // 同一时刻的事件要算进来：点开随即划掉时，它关的正是同一秒的那次打开。
+    // 它自己排在同一时刻已有事件之后（写入顺序，同 EVENT_ORDER_ASC 的 id 次序）。
+    const self = {
+      id: Number.MAX_SAFE_INTEGER,
+      device_id: device.device_id,
+      device_name: device.device_name,
+      platform: device.platform,
+      app_id: OFFLINE_MARKER_APP_ID,
+      app_name: "",
+      window_title: "",
+      display_title: "",
+      started_at: startedAt,
+      created_at: "",
+      match_key: matchKey,
+    } as ActivityRecord;
+    const atSameInstant = loadEventsAt(device.device_id, startedAt);
+    const replay = [
+      ...loadReplayBefore(device.device_id, startedAt),
+      ...atSameInstant.filter((e) => e.app_id === OFFLINE_MARKER_APP_ID),
+      self,
+      ...atSameInstant.filter((e) => e.app_id !== OFFLINE_MARKER_APP_ID),
+    ];
     const tracker = new SessionTracker();
-    tracker.feed(before);
-    const target = tracker.findTarget(device.device_id, matchKey, eventMs);
-    const opener = target?.event;
+    tracker.feed(replay);
+    const opener = tracker.closedBy.get(self)?.event;
     // 缺少 match_key 的旧数据：规则里按"匹配"处理，这里再按 app_id 核对一次
     if (!opener || (!opener.match_key && !sameApp(opener))) {
       // 此刻对应不上：iOS 照样存下来。它自己的打开可能还在路上（关闭先送达），
@@ -298,7 +319,7 @@ export async function handleReport(req: Request): Promise<Response> {
     startedAt,
     matchKey,
   ] as const;
-  const stateArgs = [
+  const stateArgsFor = (openedAt: string) => [
     device.device_id,
     device.device_name,
     device.platform,
@@ -309,8 +330,9 @@ export async function handleReport(req: Request): Promise<Response> {
     new Date().toISOString(),
     extraJson,
     matchKey,
-    startedAt, // opened_at
+    openedAt,
   ] as const;
+  const stateArgs = stateArgsFor(startedAt);
 
   if (device.platform === "ios") {
     // 重试：同一时刻同一应用的打开已记录
@@ -361,8 +383,17 @@ export async function handleReport(req: Request): Promise<Response> {
   }
 
   // Insert activity — window_title is NEVER stored (privacy: empty string)
+  // opened_at 必须指向活动表里真实存在的那条打开：关闭事件靠它确认"关的是当前会话"。
+  // 被 10 秒窗口去重时这次没有落库，改指向窗口里已有的那条。
+  let openedAt = startedAt;
   try {
-    insertActivity.run(...activityArgs);
+    const inserted = insertActivity.run(...activityArgs);
+    if (inserted.changes === 0) {
+      const existing = getDedupedActivity.get(device.device_id, effectiveAppId, titleHash, timeBucket) as
+        | { started_at: string }
+        | null;
+      if (existing) openedAt = existing.started_at;
+    }
   } catch (e: any) {
     // Log but don't expose internals
     if (!e.message?.includes("UNIQUE constraint")) {
@@ -372,7 +403,7 @@ export async function handleReport(req: Request): Promise<Response> {
 
   // Always update device state (even if activity was deduped)
   try {
-    upsertDeviceState.run(...stateArgs);
+    upsertDeviceState.run(...stateArgsFor(openedAt));
   } catch (e: any) {
     console.error("[report] Device state update error:", e.message);
     return Response.json({ error: "Internal error" }, { status: 500 });

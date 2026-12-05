@@ -199,6 +199,9 @@ export function handleTimeline(url: URL): Response {
   // 按当天 [dayStart, dayEnd) 裁剪：完全落在当天之外的段丢弃，
   // 跨界的段把起止截到日界线上，时长按截后的区间计算。
   const segments: TimelineSegment[] = [];
+  // summary 按毫秒累加后再取整：逐段四舍五入再相加，短段多时误差会累积
+  // （30–89 秒的段每段都记 1 分钟）
+  const totalMsByDevice = new Map<string, Map<string, number>>();
   for (const { seg, startMs, endMs } of visibleSpans) {
     if (startMs >= dayEndMs) continue; // 明天的段（补读的相邻事件）
     if (startMs < dayStartMs && endMs <= dayStartMs) continue; // 昨天就结束了
@@ -206,24 +209,24 @@ export function handleTimeline(url: URL): Response {
     const clipEnd = Math.min(endMs, dayEndMs);
     if (clipStart !== startMs) seg.started_at = new Date(clipStart).toISOString();
     if (clipEnd !== endMs) seg.ended_at = new Date(clipEnd).toISOString();
-    seg.duration_minutes = Math.max(0, Math.round((clipEnd - clipStart) / 60000));
+    const clipMs = Math.max(0, clipEnd - clipStart);
+    seg.duration_minutes = Math.round(clipMs / 60000);
     segments.push(seg);
+
+    let appMap = totalMsByDevice.get(seg.device_id);
+    if (!appMap) {
+      appMap = new Map();
+      totalMsByDevice.set(seg.device_id, appMap);
+    }
+    appMap.set(seg.app_name, (appMap.get(seg.app_name) || 0) + clipMs);
   }
 
   // Build summary: total minutes per app per device
-  const summaryNested = new Map<string, Map<string, number>>();
-  for (const s of segments) {
-    let appMap = summaryNested.get(s.device_id);
-    if (!appMap) {
-      appMap = new Map();
-      summaryNested.set(s.device_id, appMap);
-    }
-    appMap.set(s.app_name, (appMap.get(s.app_name) || 0) + s.duration_minutes);
-  }
-
   const summary: Record<string, Record<string, number>> = {};
-  for (const [devId, appMap] of summaryNested) {
-    summary[devId] = Object.fromEntries(appMap);
+  for (const [devId, appMap] of totalMsByDevice) {
+    summary[devId] = Object.fromEntries(
+      Array.from(appMap, ([app, ms]) => [app, Math.round(ms / 60000)])
+    );
   }
 
   return Response.json({ date, segments, summary });

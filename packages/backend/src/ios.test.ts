@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an", "ao", "ap", "aq", "ar", "as"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -27,6 +27,7 @@ process.env[`DEVICE_TOKEN_${DEVICES.length + 1}`] = "tok-win:dev-win:PC:windows"
 process.env[`DEVICE_TOKEN_${DEVICES.length + 2}`] = "tok-win2:dev-win2:PC2:windows";
 process.env[`DEVICE_TOKEN_${DEVICES.length + 3}`] = "tok-win3:dev-win3:PC3:windows";
 process.env[`DEVICE_TOKEN_${DEVICES.length + 4}`] = "tok-win4:dev-win4:PC4:windows";
+process.env[`DEVICE_TOKEN_${DEVICES.length + 5}`] = "tok-win5:dev-win5:PC5:windows";
 
 let handleReport: (req: Request) => Promise<Response>;
 let handleCurrent: (ip: string) => Response;
@@ -879,5 +880,80 @@ describe("事件顺序与重试", () => {
     const safari = segs.find((s) => s.app_id === "Safari")!;
     expect(maps.duration_minutes).toBe(90);
     expect(maps.ended_at).toBe(safari.started_at);
+  });
+});
+
+describe("同一秒的打开与关闭", () => {
+  // 快捷指令时间戳只到秒：点开 App 随即划掉，打开与关闭落在同一秒
+  test("先到打开、再到同一秒的关闭：关闭结束这次打开，设备离线", async () => {
+    const t = iso(5_000);
+    await report("ao", { app_id: "Maps", timestamp: t });
+    const close = await report("ao", { app_id: "Maps", offline: true, timestamp: t });
+    expect(close.json.offline).toBe(true);
+    expect((await deviceState("ao"))!.is_online).toBe(0);
+    const segs = await timeline("ao");
+    expect(segs.filter((s) => s.ended_at === null)).toEqual([]);
+  });
+
+  test("同一秒的关闭先到、打开后到：打开随即视为已结束", async () => {
+    const t = iso(5_000);
+    expect((await report("ap", { app_id: "Maps", offline: true, timestamp: t })).json.ignored).toBe(true);
+    const open = await report("ap", { app_id: "Maps", timestamp: t });
+    expect(open.json.closed).toBe(true);
+    expect((await deviceState("ap"))!.is_online).toBe(0);
+  });
+
+  test("之前那次同应用会话没关，又在同一秒开关一次：关的是同一秒这次", async () => {
+    await report("aq", { app_id: "Maps", timestamp: iso(4 * 60_000) });
+    const t = iso(5_000);
+    await report("aq", { app_id: "Maps", timestamp: t });
+    const close = await report("aq", { app_id: "Maps", offline: true, timestamp: t });
+    expect(close.json.offline).toBe(true);
+    expect((await deviceState("aq"))!.is_online).toBe(0);
+    const segs = await timeline("aq");
+    expect(segs.filter((s) => s.ended_at === null)).toEqual([]);
+  });
+
+  test("切换 App 同一秒（关 A、开 B）不受影响：B 在线，A 结束于 B 打开", async () => {
+    await report("ar", { app_id: "Maps", timestamp: iso(2 * 60_000) });
+    const t = iso(5_000);
+    await report("ar", { app_id: "Safari", timestamp: t });
+    const close = await report("ar", { app_id: "Maps", offline: true, timestamp: t });
+    expect(close.json.closed).toBe(true);
+    const state = await deviceState("ar");
+    expect([state!.app_id, state!.is_online]).toEqual(["Safari", 1]);
+    const segs = await timeline("ar");
+    expect(segs.find((s) => s.app_id === "Maps")!.ended_at).toBe(t);
+  });
+});
+
+describe("非 iOS 显式关闭", () => {
+  test("心跳被 10 秒窗口去重后，显式关闭仍能让设备离线", async () => {
+    // 两次上报要落在同一个 10 秒去重窗口里
+    if (Date.now() % 10_000 > 7_000) await Bun.sleep(3_100);
+    await report("win5", { app_id: "notepad.exe", window_title: "a", timestamp: iso(4_000) });
+    await report("win5", { app_id: "notepad.exe", window_title: "a", timestamp: iso(1_000) });
+    const rows = dbmod.db
+      .query("SELECT COUNT(*) AS n FROM activities WHERE device_id = 'dev-win5'")
+      .get() as { n: number };
+    expect(rows.n).toBe(1);
+    const close = await report("win5", { app_id: "notepad.exe", offline: true });
+    expect(close.json.offline).toBe(true);
+    expect((await deviceState("win5"))!.is_online).toBe(0);
+  });
+});
+
+describe("时间线汇总", () => {
+  test("summary 按毫秒累加后取整，不逐段四舍五入", async () => {
+    // Maps / Safari 交替，每段 40 秒，最后关闭 Maps
+    const base = Date.now() - 10 * 60_000;
+    const at = (s: number) => new Date(base + s * 1000).toISOString();
+    ["Maps", "Safari", "Maps", "Safari", "Maps"].forEach((app, i) => insertEvent("as", app, at(i * 40)));
+    insertEvent("as", "__offline__", at(200), "Maps");
+    const day = new Date().toISOString().slice(0, 10);
+    const res = handleTimeline(new URL(`http://local/api/timeline?date=${day}&tz=0&device_id=dev-as`));
+    const body = (await res.json()) as { summary: Record<string, Record<string, number>> };
+    // Maps 120 秒 → 2 分钟、Safari 80 秒 → 1 分钟（逐段取整会是 3 和 2）
+    expect(body.summary["dev-as"]).toEqual({ Maps: 2, Safari: 1 });
   });
 });

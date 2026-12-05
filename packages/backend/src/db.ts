@@ -221,6 +221,12 @@ export const insertActivity = db.prepare(`
   ON CONFLICT(device_id, app_id, title_hash, time_bucket) DO NOTHING
 `);
 
+// 被 insertActivity 去重时，窗口里已有的那条记录（与唯一索引同一组列）
+export const getDedupedActivity = db.prepare(`
+  SELECT started_at FROM activities
+  WHERE device_id = ? AND app_id = ? AND title_hash = ? AND time_bucket = ?
+`);
+
 // iOS 事件（打开 / 关闭标记）写入：带 match_key。每条都是会话边界，title_hash 由调用方给唯一值
 export const insertIosEvent = db.prepare(`
   INSERT INTO activities (device_id, device_name, platform, app_id, app_name, window_title, display_title, title_hash, time_bucket, started_at, match_key)
@@ -256,6 +262,12 @@ export const getFirstOpenFrom = db.prepare(`
 /** 某设备 [from, to) 内的全部事件（按事件顺序） */
 export const getEventsInRange = db.prepare(`
   SELECT * FROM activities WHERE device_id = ? AND started_at >= ? AND started_at < ?
+  ORDER BY ${EVENT_ORDER_ASC}
+`);
+
+/** 某设备恰好在 ts 时刻的全部事件（按事件顺序） */
+export const getEventsAt = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at = ?
   ORDER BY ${EVENT_ORDER_ASC}
 `);
 

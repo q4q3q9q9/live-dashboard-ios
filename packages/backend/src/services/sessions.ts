@@ -15,11 +15,14 @@
 //   - "关闭 *"（无条件离线：锁屏 / 睡眠专注模式）：关闭最近的打开（若尚未关闭）。
 //     iOS 会话打开已超过 IOS_IDLE_MINUTES 时不关闭——那次会话已按超时结束，不能被
 //     一条很晚的 * 延长到 * 的时刻（设备已离线时收到的 * 同样只作为截止依据）。
+//   - 同一时刻：默认关闭先于打开（切换 App：关 A、开 B 同一秒）；但关闭 K 与同一时刻的
+//     打开 K 是同一应用时，排到那次打开之后、由它结束（点开随即划掉，打开与关闭同一秒）。
 //   - 缺少 match_key 的旧记录（升级前写入）：用它存下的 app_id 算出同样的应用身份再核对；
 //     只有 app_id 已被匿名成 private（原始 ID 已抹掉）时才无法核对，按旧行为视为匹配。
 
 import type { ActivityRecord } from "../types";
 import {
+  getEventsAt,
   getEventsFrom,
   getEventsInRange,
   getFirstOpenFrom,
@@ -103,18 +106,64 @@ export class SessionTracker {
     return null;
   }
 
+  /** 每条关闭标记结束了哪次会话（孤立标记不在其中）；由 feed 填写 */
+  readonly closedBy = new Map<ActivityRecord, OpenSession>();
+
   /** 按顺序喂入一串事件（打开 / 关闭标记混合）。返回每条打开对应的会话对象 */
   feed(events: ActivityRecord[]): Map<ActivityRecord, OpenSession> {
     const sessions = new Map<ActivityRecord, OpenSession>();
-    for (const e of events) {
+    for (const e of reorderSameInstant(events)) {
       if (isOfflineMarker(e.app_id)) {
-        this.close(e.device_id, e.match_key ?? "", toMs(e.started_at));
+        const target = this.close(e.device_id, e.match_key ?? "", toMs(e.started_at));
+        if (target) this.closedBy.set(e, target);
       } else {
         sessions.set(e, this.open(e));
       }
     }
     return sessions;
   }
+}
+
+/**
+ * 同一设备、同一时刻的事件：默认"关闭先于打开"（切换 App：关 A、开 B 同一秒）。
+ * 例外：关闭 K 与同一时刻的打开 K 同属一个应用时，它关的就是这次打开——
+ * 快捷指令时间戳只到秒，点开 App 随即划掉，打开与关闭落在同一秒；按默认顺序
+ * 这条关闭会落在打开之前，变成孤立标记，设备挂在线直到超时。
+ * 这类关闭挪到同一时刻的打开之后。* 与缺少应用身份的关闭不参与（保持先关后开）。
+ * 输入须已按 EVENT_ORDER_ASC 排好序。
+ */
+function reorderSameInstant(events: ActivityRecord[]): ActivityRecord[] {
+  const out: ActivityRecord[] = [];
+  let i = 0;
+  while (i < events.length) {
+    const first = events[i]!;
+    let j = i + 1;
+    // 只按时刻分组：时间线里多台设备的同刻事件可能交错，规则按设备分别判断
+    while (j < events.length && events[j]!.started_at === first.started_at) j++;
+    const group = events.slice(i, j);
+    i = j;
+    if (group.length < 2) {
+      out.push(...group);
+      continue;
+    }
+    const openKeys = new Set<string>(); // device_id + "\n" + 应用身份
+    for (const e of group) {
+      if (isOfflineMarker(e.app_id)) continue;
+      const k = openKey(e);
+      if (k) openKeys.add(`${e.device_id}\n${k}`);
+    }
+    const ownsOpen = (e: ActivityRecord) =>
+      isOfflineMarker(e.app_id) &&
+      !!e.match_key &&
+      e.match_key !== UNCONDITIONAL_CLOSE_KEY &&
+      openKeys.has(`${e.device_id}\n${e.match_key}`);
+    out.push(
+      ...group.filter((e) => isOfflineMarker(e.app_id) && !ownsOpen(e)),
+      ...group.filter((e) => !isOfflineMarker(e.app_id)),
+      ...group.filter(ownsOpen)
+    );
+  }
+  return out;
 }
 
 // ── 重放窗口：按会话边界读取，不按条数 ──
@@ -127,6 +176,11 @@ export class SessionTracker {
 export function loadReplayBefore(deviceId: string, ts: string): ActivityRecord[] {
   const third = getNthOpenBefore.get(deviceId, ts, 2) as { started_at: string } | null;
   return getEventsInRange.all(deviceId, third?.started_at ?? "", ts) as ActivityRecord[];
+}
+
+/** 某设备恰好在 ts 时刻的全部事件（按事件顺序） */
+export function loadEventsAt(deviceId: string, ts: string): ActivityRecord[] {
+  return getEventsAt.all(deviceId, ts) as ActivityRecord[];
 }
 
 /**
