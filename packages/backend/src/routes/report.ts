@@ -363,7 +363,7 @@ export async function handleReport(req: Request): Promise<Response> {
     let isStaleOpen = false;
     let closedLater = false;
     let closedAtMs = 0;
-    let closedByUnconditional = false;
+    let unconditionalAfter = false;
     try {
       db.transaction(() => {
         const inserted = insertIosEvent.run(
@@ -391,16 +391,22 @@ export async function handleReport(req: Request): Promise<Response> {
             closedAtMs = session.closedAtMs;
           }
         }
-        // 结束它的是不是无条件离线 *：* 不等宽限期，两种送达顺序下都立即离线
-        for (const [marker, session] of tracker.closedBy) {
-          if (session.event.id === ownId && marker.match_key === UNCONDITIONAL_CLOSE_KEY) {
-            closedByUnconditional = true;
+        // 这次打开之后、下一次打开之前出现过无条件离线 *（锁屏 / 睡眠）：设备已经离线，
+        // 立即生效、不等宽限期。* 可能直接结束了这次打开，也可能晚于结束它的普通关闭
+        // （打开 → 关闭 → *，打开最后送达）——两种情况都一样。时间线不受影响，
+        // 这一段仍在结束它的那条关闭处截止。同一时刻的 * 排在打开之前，属于上一个会话。
+        const ownIndex = events.findIndex((e) => e.id === ownId);
+        for (const e of events.slice(ownIndex + 1)) {
+          if (e.app_id !== OFFLINE_MARKER_APP_ID) break; // 下一次打开
+          if (e.match_key === UNCONDITIONAL_CLOSE_KEY) {
+            unconditionalAfter = true;
+            break;
           }
         }
         isStaleOpen = Number.isFinite(openedMs) && eventMs < openedMs;
         if (!isStaleOpen) {
           upsertDeviceState.run(...stateArgs);
-          if (closedByUnconditional) setDeviceOffline.run(new Date().toISOString(), device.device_id);
+          if (unconditionalAfter) setDeviceOffline.run(new Date().toISOString(), device.device_id);
           else if (closedLater) goOffline(closedAtMs);
         }
       })();
@@ -409,7 +415,11 @@ export async function handleReport(req: Request): Promise<Response> {
       return retryableError();
     }
     return Response.json(
-      isStaleOpen ? { ok: true, stale: true } : closedLater ? { ok: true, closed: true } : { ok: true }
+      isStaleOpen
+        ? { ok: true, stale: true }
+        : closedLater || unconditionalAfter
+          ? { ok: true, closed: true }
+          : { ok: true }
     );
   }
 

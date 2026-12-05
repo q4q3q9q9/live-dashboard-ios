@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an", "ao", "ap", "aq", "ar", "as", "at", "au", "av", "aw", "ax", "ay"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an", "ao", "ap", "aq", "ar", "as", "at", "au", "av", "aw", "ax", "ay", "p1", "p2", "p3", "p4", "p5", "p6"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -1025,6 +1025,36 @@ describe("关闭后的离线宽限期", () => {
       await report("ay", { app_id: "Safari", timestamp: iso(1_000) });
       const row = dbmod.getDeviceState.get("dev-ay") as { is_online: number; app_id: string };
       expect([row.app_id, row.is_online]).toEqual(["Safari", 1]);
+    });
+  });
+
+  // 打开 Maps（60 秒前）→ 关闭 Maps（5 秒前，仍在宽限期内）→ 睡眠 *（1 秒前）
+  // 六种送达顺序：设备都应立即离线；时间线里 Maps 都结束于普通关闭的时刻。
+  const ORDERS: Array<Array<"open" | "close" | "sleep">> = [
+    ["open", "close", "sleep"],
+    ["open", "sleep", "close"],
+    ["close", "open", "sleep"],
+    ["close", "sleep", "open"],
+    ["sleep", "open", "close"],
+    ["sleep", "close", "open"],
+  ];
+  ORDERS.forEach((order, i) => {
+    test(`打开 / 关闭 / 睡眠按「${order.join(" → ")}」送达：立即离线，时间线结束于关闭`, async () => {
+      await withGrace("30", async () => {
+        const dev = `p${i + 1}`;
+        const openAt = iso(60_000);
+        const closeAt = iso(5_000);
+        const sleepAt = iso(1_000);
+        const bodies = {
+          open: { app_id: "Maps", timestamp: openAt },
+          close: { app_id: "Maps", offline: true, timestamp: closeAt },
+          sleep: { app_id: "*", offline: true, timestamp: sleepAt },
+        };
+        for (const kind of order) await report(dev, bodies[kind]);
+        expect((await deviceState(dev))!.is_online).toBe(0);
+        const maps = (await timeline(dev)).find((s) => s.app_id === "Maps")!;
+        expect(maps.ended_at).toBe(closeAt);
+      });
     });
   });
 
