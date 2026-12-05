@@ -5,7 +5,8 @@
 
 services:
   dashboard:
-    image: ghcr.io/monika-dream/live-dashboard:latest
+    # 本 fork 的镜像（main 每次更新由 GitHub Actions 自动构建）；上游镜像不含 iOS 支持
+    image: ghcr.io/q4q3q9q9/live-dashboard-ios:latest
     container_name: live_dashboard
     restart: unless-stopped
     ports:
