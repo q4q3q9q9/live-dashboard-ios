@@ -50,7 +50,8 @@ export interface DeviceState {
   extra: string; // JSON string
   match_key?: string; // server-only, never exposed
   opened_at?: string; // server-only, never exposed
-  closed_at?: string; // server-only, never exposed
+  closed_at?: string; // server-only, never exposed (deprecated, unused)
+  closed_all_at?: string; // server-only, never exposed (deprecated, migrated to markers)
 }
 
 export interface TimelineSegment {

@@ -63,3 +63,12 @@ export const OFFLINE_MARKER_APP_ID = "__offline__";
 export function isOfflineMarker(appId: string | undefined | null): boolean {
   return appId === OFFLINE_MARKER_APP_ID;
 }
+
+/** 无条件离线（锁屏 / 睡眠专注模式，app_id 为 *）的离线标记 match_key */
+export const UNCONDITIONAL_CLOSE_KEY = "*";
+
+/**
+ * 切换 App 时"关 A"与"开 B"两条自动化几乎同时触发，快捷指令的时间戳只到秒，
+ * "关 A"可能比"开 B"晚一两秒。在这个容差内，A 的关闭仍归属 A（见 sessions.ts）。
+ */
+export const IOS_SWITCH_JITTER_MS = 10_000;

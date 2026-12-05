@@ -100,8 +100,8 @@ if (!columnExists("device_states", "opened_at")) {
   db.run("ALTER TABLE device_states ADD COLUMN opened_at TEXT DEFAULT ''");
 }
 
-// device_states.closed_at — 最近一次被接受的"关闭"事件时间。早于它的"打开"
-// 属于已经关掉的会话（例如快捷指令重试一条旧的打开请求），不能让设备重新上线。
+// device_states.closed_at — 已停用（保留列以兼容已有数据库）。"打开"是否已被更晚的
+// 关闭结束，现在由 report.ts 按事件重放判断（services/sessions.ts），不再看这一列。
 if (!columnExists("device_states", "closed_at")) {
   db.run("ALTER TABLE device_states ADD COLUMN closed_at TEXT DEFAULT ''");
 }
@@ -111,6 +111,44 @@ if (!columnExists("device_states", "closed_at")) {
 if (!columnExists("activities", "match_key")) {
   db.run("ALTER TABLE activities ADD COLUMN match_key TEXT DEFAULT ''");
 }
+
+// device_states.closed_all_at — 分支上的过渡版本用过的列（无条件离线时间），已停用。
+// 那个版本在设备已离线时只写这一列、不写离线标记；现在改为按活动记录重放判断，
+// 所以把它迁移成一条 * 离线标记（已有同刻标记则跳过），再清空。
+// 列本身保留（SQLite 删列代价大），对外接口里显式剔除。
+if (columnExists("device_states", "closed_all_at")) {
+  db.run(`
+    INSERT INTO activities (device_id, device_name, platform, app_id, app_name, window_title,
+      display_title, title_hash, time_bucket, started_at, match_key)
+    SELECT s.device_id, s.device_name, s.platform, '__offline__', '', '', '',
+      'offline:migrated:' || s.device_id || ':' || s.closed_all_at, 0, s.closed_all_at, '*'
+    FROM device_states s
+    WHERE s.closed_all_at IS NOT NULL AND s.closed_all_at != ''
+      AND NOT EXISTS (
+        SELECT 1 FROM activities a
+        WHERE a.device_id = s.device_id AND a.started_at = s.closed_all_at
+          AND a.app_id = '__offline__' AND a.match_key = '*'
+      )
+  `);
+  db.run("UPDATE device_states SET closed_all_at = '' WHERE closed_all_at != ''");
+}
+
+// 回填 opened_at：更早的版本没有这一列，升级后为空，关闭事件就无法确认"关的是不是
+// 设备当前会话"，设备会一直显示在线。只回填能确认的情况：该设备最近一次打开
+// 就是状态里的这个应用（按 app_id 核对），取那次打开的时间。已有值的行不动。
+db.run(`
+  UPDATE device_states SET opened_at = (
+    SELECT a.started_at FROM activities a
+    WHERE a.device_id = device_states.device_id AND a.app_id != '__offline__'
+    ORDER BY a.started_at DESC, a.id DESC LIMIT 1
+  )
+  WHERE (opened_at IS NULL OR opened_at = '')
+    AND (
+      SELECT a.app_id FROM activities a
+      WHERE a.device_id = device_states.device_id AND a.app_id != '__offline__'
+      ORDER BY a.started_at DESC, a.id DESC LIMIT 1
+    ) = device_states.app_id
+`);
 
 // ── Health records table ──
 
@@ -175,10 +213,18 @@ export function hmacTitle(title: string): string {
 }
 
 // Prepared statements
+// match_key 同样写入：关闭事件在重放时要核对"关的是不是这个应用"，
+// 缺少它的记录只能按旧行为宽松匹配（见 services/sessions.ts）。
 export const insertActivity = db.prepare(`
-  INSERT INTO activities (device_id, device_name, platform, app_id, app_name, window_title, display_title, title_hash, time_bucket, started_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO activities (device_id, device_name, platform, app_id, app_name, window_title, display_title, title_hash, time_bucket, started_at, match_key)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(device_id, app_id, title_hash, time_bucket) DO NOTHING
+`);
+
+// 被 insertActivity 去重时，窗口里已有的那条记录（与唯一索引同一组列）
+export const getDedupedActivity = db.prepare(`
+  SELECT started_at FROM activities
+  WHERE device_id = ? AND app_id = ? AND title_hash = ? AND time_bucket = ?
 `);
 
 // iOS 事件（打开 / 关闭标记）写入：带 match_key。每条都是会话边界，title_hash 由调用方给唯一值
@@ -192,10 +238,43 @@ export const insertIosEvent = db.prepare(`
 export const EVENT_ORDER_ASC = "started_at ASC, (app_id = '__offline__') DESC, id ASC";
 export const EVENT_ORDER_DESC = "started_at DESC, (app_id = '__offline__') ASC, id DESC";
 
-/** 某设备严格早于 ts 的最近一条事件（关闭事件找它对应的打开） */
-export const getEventBefore = db.prepare(`
-  SELECT * FROM activities WHERE device_id = ? AND started_at < ?
-  ORDER BY ${EVENT_ORDER_DESC} LIMIT 1
+// ── 会话重放用的查询（按会话边界取，不按条数：中间夹多少条无关记录都不影响）──
+// 用法见 services/sessions.ts 的 loadReplayBefore / loadReplayAfter。
+
+/** 某设备严格早于 ts 的第 (offset+1) 近的"打开"的时间（离线标记不算） */
+export const getNthOpenBefore = db.prepare(`
+  SELECT started_at FROM activities
+  WHERE device_id = ? AND started_at < ? AND app_id != '__offline__'
+  ORDER BY ${EVENT_ORDER_DESC} LIMIT 1 OFFSET ?
+`);
+
+/**
+ * 某设备 ts 及之后的第一次"打开"的时间；与 ts 同一时刻的只算 id 大于 afterId 的
+ * （跳过正在处理的那条打开本身；不需要跳过时传 -1）
+ */
+export const getFirstOpenFrom = db.prepare(`
+  SELECT started_at FROM activities
+  WHERE device_id = ?1 AND app_id != '__offline__'
+    AND (started_at > ?2 OR (started_at = ?2 AND id > ?3))
+  ORDER BY ${EVENT_ORDER_ASC} LIMIT 1
+`);
+
+/** 某设备 [from, to) 内的全部事件（按事件顺序） */
+export const getEventsInRange = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at >= ? AND started_at < ?
+  ORDER BY ${EVENT_ORDER_ASC}
+`);
+
+/** 某设备恰好在 ts 时刻的全部事件（按事件顺序） */
+export const getEventsAt = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at = ?
+  ORDER BY ${EVENT_ORDER_ASC}
+`);
+
+/** 某设备 from 及之后的全部事件（按事件顺序） */
+export const getEventsFrom = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at >= ?
+  ORDER BY ${EVENT_ORDER_ASC}
 `);
 
 /** 同一时刻、同一应用、同类（打开 / 关闭）的事件是否已存在——用于重试幂等 */
@@ -203,10 +282,6 @@ export const findSameEvent = db.prepare(`
   SELECT id FROM activities
   WHERE device_id = ? AND started_at = ? AND match_key = ? AND (app_id = '__offline__') = ?
   LIMIT 1
-`);
-
-export const setDeviceClosedAt = db.prepare(`
-  UPDATE device_states SET closed_at = ? WHERE device_id = ?
 `);
 
 export const upsertDeviceState = db.prepare(`
@@ -247,17 +322,6 @@ export const getTimelineByRangeAndDevice = db.prepare(`
 `);
 
 // 参数：iOS 超时分钟数。iOS 只有事件触发上报、没有心跳，不能用 1 分钟超时。
-// 时间线跨日：某设备在日界线之前的最后一条 / 之后的第一条事件
-export const getActivityBefore = db.prepare(`
-  SELECT * FROM activities WHERE device_id = ? AND started_at < ?
-  ORDER BY ${EVENT_ORDER_DESC} LIMIT 1
-`);
-
-export const getActivityFrom = db.prepare(`
-  SELECT * FROM activities WHERE device_id = ? AND started_at >= ?
-  ORDER BY ${EVENT_ORDER_ASC} LIMIT 1
-`);
-
 export const markOfflineDevices = db.prepare(`
   UPDATE device_states SET is_online = 0
   WHERE is_online = 1

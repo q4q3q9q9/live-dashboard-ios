@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an", "ao", "ap", "aq", "ar", "as"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -24,6 +24,10 @@ DEVICES.forEach((d, i) => {
   process.env[`DEVICE_TOKEN_${i + 1}`] = `tok-${d}:dev-${d}:Dev ${d}:ios`;
 });
 process.env[`DEVICE_TOKEN_${DEVICES.length + 1}`] = "tok-win:dev-win:PC:windows";
+process.env[`DEVICE_TOKEN_${DEVICES.length + 2}`] = "tok-win2:dev-win2:PC2:windows";
+process.env[`DEVICE_TOKEN_${DEVICES.length + 3}`] = "tok-win3:dev-win3:PC3:windows";
+process.env[`DEVICE_TOKEN_${DEVICES.length + 4}`] = "tok-win4:dev-win4:PC4:windows";
+process.env[`DEVICE_TOKEN_${DEVICES.length + 5}`] = "tok-win5:dev-win5:PC5:windows";
 
 let handleReport: (req: Request) => Promise<Response>;
 let handleCurrent: (ip: string) => Response;
@@ -100,7 +104,15 @@ async function timeline(device: string, date?: string, tz = 0) {
 function insertRaw(device: string, appId: string, startedAt: string) {
   dbmod.insertActivity.run(
     `dev-${device}`, `Dev ${device}`, "ios", appId, appId, "", "",
-    `raw:${crypto.randomUUID()}`, 0, startedAt
+    `raw:${crypto.randomUUID()}`, 0, startedAt, ""
+  );
+}
+
+/** 直接写入一条带 match_key 的 iOS 事件（打开，或 appId 为 __offline__ 的关闭标记） */
+function insertEvent(device: string, appId: string, startedAt: string, keyApp: string = appId) {
+  dbmod.insertIosEvent.run(
+    `dev-${device}`, `Dev ${device}`, "ios", appId, appId === "__offline__" ? "" : appId, "",
+    `raw:${crypto.randomUUID()}`, 0, startedAt, dbmod.hmacTitle(`app:${keyApp.toLowerCase()}`)
   );
 }
 
@@ -156,9 +168,11 @@ describe("iOS 会话", () => {
 
 describe("关闭事件匹配", () => {
   test("两个私密 App 间切换，前一个的迟到关闭被忽略", async () => {
-    await report("f", { app_id: "招商银行" });
-    await report("f", { app_id: "Bitwarden" });
-    const late = await report("f", { app_id: "招商银行", offline: true });
+    // 显式时间戳：不带时间戳时两次请求可能落在同一毫秒，测试会随机失败。
+    // 关闭比 Bitwarden 打开晚 20 秒，超出切换容差（IOS_SWITCH_JITTER_MS），应被忽略
+    await report("f", { app_id: "招商银行", timestamp: iso(60_000) });
+    await report("f", { app_id: "Bitwarden", timestamp: iso(40_000) });
+    const late = await report("f", { app_id: "招商银行", offline: true, timestamp: iso(20_000) });
     expect(late.json.ignored).toBe(true);
     expect((await deviceState("f"))!.is_online).toBe(1);
     const own = await report("f", { app_id: "Bitwarden", offline: true });
@@ -183,7 +197,8 @@ describe("关闭事件匹配", () => {
   });
 
   test("app_id 为 * 时无条件离线", async () => {
-    await report("i", { app_id: "原神" });
+    // 打开明确早于 *：同一毫秒时按"先关闭、再打开"，* 不结束这次会话
+    await report("i", { app_id: "原神", timestamp: iso(1_000) });
     const r = await report("i", { app_id: "*", offline: true });
     expect(r.json.offline).toBe(true);
     expect((await deviceState("i"))!.is_online).toBe(0);
@@ -250,7 +265,12 @@ describe("长会话（超过离线超时）", () => {
   });
 
   test("已显式关闭过的会话，重复关闭被忽略", async () => {
-    const again = await report("l", { app_id: "原神", offline: true });
+    // 晚于上一次关闭（不带时间戳可能与上一条同一毫秒，被识别成重试 duplicate）
+    const again = await report("l", {
+      app_id: "原神",
+      offline: true,
+      timestamp: new Date(Date.now() + 1_000).toISOString(),
+    });
     expect(again.json.ignored).toBe(true);
   });
 
@@ -500,6 +520,29 @@ describe("私密应用：历史数据与真实 bundle id", () => {
     expect(left.n).toBe(0);
   });
 
+  test("启动清理遇到唯一索引冲突：不报错、不删记录，私密时长不算给别的 App", async () => {
+    // 同一 10 秒窗口：私密应用 → Maps → Bitwarden（旧数据，原始 ID），一分钟后切到 Mail
+    const base = Date.now() - min(5);
+    const at = (ms: number) => new Date(base + ms).toISOString();
+    const ins = `INSERT INTO activities (device_id, device_name, platform, app_id, app_name,
+      window_title, display_title, title_hash, time_bucket, started_at)
+      VALUES ('dev-win2', 'PC2', 'windows', ?, ?, '', '', ?, 42, ?)`;
+    dbmod.db.run(ins, ["private", "私密应用", "same-hash", at(0)]);
+    dbmod.db.run(ins, ["Maps", "Maps", "maps-hash", at(2_000)]);
+    dbmod.db.run(ins, ["com.x8bit.bitwarden", "Bitwarden", "same-hash", at(5_000)]);
+    dbmod.db.run(ins, ["Mail", "Mail", "mail-hash", at(65_000)]);
+    const { scrubPrivateAppIds } = await import("./services/scrub-private");
+    expect(() => scrubPrivateAppIds()).not.toThrow();
+    const rows = dbmod.db
+      .query("SELECT app_id FROM activities WHERE device_id = 'dev-win2' ORDER BY started_at")
+      .all() as { app_id: string }[];
+    expect(rows.map((r) => r.app_id)).toEqual(["private", "Maps", "private", "Mail"]);
+    const segs = await timeline("win2");
+    const minutes = (id: string) =>
+      segs.filter((x) => x.app_id === id).reduce((n, x) => n + x.duration_minutes, 0);
+    expect([minutes("private"), minutes("Maps")]).toEqual([1, 0]);
+  });
+
   test("App Store 核实过的真实 bundle id 全部匿名", async () => {
     const { KNOWN_SECRET_BUNDLE_IDS } = await import("./services/privacy-tiers");
     for (const id of KNOWN_SECRET_BUNDLE_IDS) {
@@ -552,5 +595,365 @@ describe("事件顺序与重试", () => {
     expect([dev!.app_id, dev!.is_online]).toEqual(["Safari", 1]); // 当前状态不受影响
     const maps = (await timeline("aa")).find((s) => s.app_id === "Maps")!;
     expect(maps.duration_minutes).toBe(94); // 不是默认的 30（测试中 IDLE=30）
+  });
+
+  test("切换 App 时「关 A」比「开 B」晚一秒：B 保持在线、时长不丢（先到后到都一样）", async () => {
+    for (const [dev, closeFirst] of [["ab", true], ["ac", false]] as const) {
+      await report(dev, { app_id: "微信", timestamp: iso(4 * 60_000) });
+      const openB = () => report(dev, { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
+      const closeA = () => report(dev, { app_id: "微信", offline: true, timestamp: iso(2 * 60_000 - 1_000) });
+      if (closeFirst) {
+        await closeA();
+        expect((await openB()).json.stale).toBeUndefined();
+      } else {
+        await openB();
+        await closeA();
+      }
+      const state = await deviceState(dev);
+      expect([state!.app_id, state!.is_online]).toEqual(["哔哩哔哩", 1]);
+      const segs = await timeline(dev);
+      expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([
+        ["微信", 2, false],
+        ["哔哩哔哩", 2, true],
+      ]);
+      // 之后正常关闭 B：不能被 A 的错位标记挡住
+      const closeB = await report(dev, { app_id: "哔哩哔哩", offline: true, timestamp: iso(60_000) });
+      expect(closeB.json.offline).toBe(true);
+      expect((await deviceState(dev))!.is_online).toBe(0);
+      const after = await timeline(dev);
+      expect(after.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([
+        ["微信", 2, false],
+        ["哔哩哔哩", 1, false],
+      ]);
+    }
+  });
+
+  test("无条件离线（*）之后迟到的别的 App 的打开：记为最新会话但立即离线，不重新上线", async () => {
+    await report("ad", { app_id: "微信", timestamp: iso(4 * 60_000) });
+    expect((await report("ad", { app_id: "*", offline: true, timestamp: iso(2 * 60_000) })).json.offline).toBe(true);
+    const late = await report("ad", { app_id: "哔哩哔哩", timestamp: iso(3 * 60_000) });
+    expect(late.json.closed).toBe(true);
+    const state = await deviceState("ad");
+    expect([state!.app_id, state!.is_online]).toEqual(["哔哩哔哩", 0]);
+    // 历史照常补齐：微信 4→3 分钟前，B站 3→2 分钟前（被 * 结束）
+    const segs = await timeline("ad");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["微信", 1], ["哔哩哔哩", 1]]);
+  });
+
+  test("午夜前切换 App、A 的错位关闭标记落在最后：次日时间线仍有 B", async () => {
+    // UTC+8 本地 2026-01-11 23:50 开微信，23:59:58 开B站，23:59:59 微信的关闭（错位）
+    insertEvent("ae", "微信", "2026-01-11T15:50:00.000Z");
+    insertEvent("ae", "哔哩哔哩", "2026-01-11T15:59:58.000Z");
+    insertEvent("ae", "__offline__", "2026-01-11T15:59:59.000Z", "微信");
+    const day1 = await timeline("ae", "2026-01-11", -480);
+    const day2 = await timeline("ae", "2026-01-12", -480);
+    expect(day1[0]!.app_id).toBe("微信");
+    expect(day1[0]!.duration_minutes).toBe(10);
+    // B 没有关闭：按超时（测试中 IDLE=30）结算，次日部分约 30 分钟
+    expect(day2.map((s) => [s.app_id, s.duration_minutes])).toEqual([["哔哩哔哩", 30]]);
+  });
+
+  test("Windows 心跳中断后才收到显式关闭：仍按心跳规则只记 1 分钟", async () => {
+    await report("win3", { app_id: "Maps", timestamp: iso(4 * 60_000) });
+    await report("win3", { app_id: "Maps", offline: true, timestamp: iso(60_000) });
+    const segs = await timeline("win3");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["Maps", 1]]);
+  });
+
+  test("无条件离线（*）与打开同一时刻：先关闭再打开，状态与时间线一致（与送达顺序无关）", async () => {
+    for (const [dev, openFirst] of [["ag", true], ["ah", false]] as const) {
+      const t = new Date(Date.now() - 2 * 60_000).toISOString().replace(/\.\d{3}Z$/, ".000Z");
+      await report(dev, { app_id: "微信", timestamp: iso(4 * 60_000) });
+      const open = () => report(dev, { app_id: "哔哩哔哩", timestamp: t });
+      const all = () => report(dev, { app_id: "*", offline: true, timestamp: t });
+      if (openFirst) {
+        await open();
+        await all();
+      } else {
+        await all();
+        await open();
+      }
+      const state = await deviceState(dev);
+      expect([state!.app_id, state!.is_online]).toEqual(["哔哩哔哩", 1]);
+      const segs = await timeline(dev);
+      expect(segs.map((s) => [s.app_id, s.ended_at === null])).toEqual([
+        ["微信", false],
+        ["哔哩哔哩", true],
+      ]);
+    }
+  });
+
+  test("设备已离线时的无条件离线（*）也要记下：迟到的打开不上线，时间线在 * 处截止", async () => {
+    await report("ai", { app_id: "微信", timestamp: iso(4 * 60_000) });
+    await report("ai", { app_id: "微信", offline: true, timestamp: iso(3 * 60_000) });
+    expect((await report("ai", { app_id: "*", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    const late = await report("ai", { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
+    expect(late.json.closed).toBe(true);
+    expect((await deviceState("ai"))!.is_online).toBe(0);
+    const segs = await timeline("ai");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([
+      ["微信", 1, false],
+      ["哔哩哔哩", 1, false], // 不是按超时记 30 分钟
+    ]);
+  });
+
+  test("新设备的第一条请求就是 *：之后补到的更早的打开不上线", async () => {
+    expect((await report("aj", { app_id: "*", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    const late = await report("aj", { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
+    expect(late.json.closed).toBe(true);
+    expect((await deviceState("aj"))!.is_online).toBe(0);
+    const segs = await timeline("aj");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["哔哩哔哩", 1]]);
+  });
+
+  test("关闭先于它自己的打开送达：打开补到后不显示在线，按真实时长计入", async () => {
+    await report("ak", { app_id: "微信", timestamp: iso(4 * 60_000) });
+    await report("ak", { app_id: "微信", offline: true, timestamp: iso(3 * 60_000) });
+    // B 在 2 分钟前打开、1 分钟前关闭，关闭先到
+    expect((await report("ak", { app_id: "哔哩哔哩", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    const open = await report("ak", { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
+    expect(open.json.closed).toBe(true);
+    const state = await deviceState("ak");
+    expect([state!.app_id, state!.is_online]).toEqual(["哔哩哔哩", 0]);
+    const segs = await timeline("ak");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([
+      ["微信", 1, false],
+      ["哔哩哔哩", 1, false],
+    ]);
+  });
+
+  test("同一 App 上次已超时，这次的关闭先于打开送达：不显示在线，只记真实时长", async () => {
+    await report("al", { app_id: "Books", timestamp: iso(0) });
+    ageSession("al", 300); // 5 小时前打开、早已超时（测试中 MAX_SESSION=240）
+    // 今天 2 分钟前重开、1 分钟前关闭；关闭先到，此刻只能匹配到 5 小时前那次
+    expect((await report("al", { app_id: "Books", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    const open = await report("al", { app_id: "Books", timestamp: iso(2 * 60_000) });
+    expect(open.json.closed).toBe(true);
+    expect((await deviceState("al"))!.is_online).toBe(0);
+    const today = (await timeline("al")).at(-1)!;
+    expect([today.duration_minutes, today.ended_at === null]).toEqual([1, false]);
+  });
+
+  test("Windows：对应不上的关闭（返回 ignored）不会截断别的 App 的时长", async () => {
+    await report("win4", { app_id: "Maps", window_title: "a", timestamp: iso(3 * 60_000) });
+    const r = await report("win4", { app_id: "Mail", offline: true, timestamp: iso(3 * 60_000 - 1_000) });
+    expect(r.json.ignored).toBe(true);
+    await report("win4", { app_id: "Maps", window_title: "b", timestamp: iso(2 * 60_000) });
+    const segs = await timeline("win4");
+    expect(segs[0]!.app_id).toBe("Maps");
+    expect(segs[0]!.duration_minutes).toBe(1);
+  });
+
+  test("从过渡版本升级：closed_all_at 迁移成离线标记，且不出现在公开接口", async () => {
+    const { Database } = await import("bun:sqlite");
+    const up = mkdtempSync(join(tmpdir(), "ld-upgrade-"));
+    const env = {
+      ...process.env,
+      DB_PATH: join(up, "u.db"),
+      HASH_SECRET: "test-secret",
+      DEVICE_TOKEN_1: "tok-u:dev-u:Dev u:ios",
+    };
+    for (let i = 2; i <= 40; i++) delete (env as Record<string, string | undefined>)[`DEVICE_TOKEN_${i}`];
+    const run = (code: string) => {
+      const file = join(up, `s${crypto.randomUUID()}.ts`);
+      writeFileSync(file, code);
+      const r = Bun.spawnSync(["bun", file], { env, cwd: up });
+      expect(r.exitCode).toBe(0);
+      return r.stdout.toString();
+    };
+    const src = import.meta.dir;
+    run(`await import(${JSON.stringify(join(src, "db.ts"))});`); // 建表
+    // 模拟过渡版本：设备已离线时收到 1 分钟前的 *，只写了状态列
+    const raw = new Database(env.DB_PATH);
+    raw.run("ALTER TABLE device_states ADD COLUMN closed_all_at TEXT DEFAULT ''");
+    raw.run(
+      `INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title,
+        display_title, last_seen_at, extra, is_online, closed_all_at)
+       VALUES ('dev-u', 'Dev u', 'ios', '微信', '微信', '', '', ?, '{}', 0, ?)`,
+      [iso(3 * 60_000), iso(60_000)]
+    );
+    raw.close();
+    const out = run(`
+      const { handleCurrent } = await import(${JSON.stringify(join(src, "routes/current.ts"))});
+      const { handleReport } = await import(${JSON.stringify(join(src, "routes/report.ts"))});
+      const before = await handleCurrent("127.0.0.1").json();
+      const res = await handleReport(new Request("http://l/api/report", {
+        method: "POST", headers: { authorization: "Bearer tok-u" },
+        body: JSON.stringify({ app_id: "哔哩哔哩", timestamp: ${JSON.stringify(iso(90_000))} }),
+      }));
+      const after = await handleCurrent("127.0.0.1").json();
+      console.log(JSON.stringify({ before, report: await res.json(), after }));
+    `);
+    rmSync(up, { recursive: true, force: true });
+    const { before, report: rep, after } = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(JSON.stringify(before)).not.toContain("closed_all_at");
+    expect(rep.closed).toBe(true);
+    expect(after.devices.find((d: any) => d.device_id === "dev-u").is_online).toBe(0);
+  });
+
+  test("升级前的打开记录（无 match_key）：别的 App 的关闭不会挡住它真正的关闭", async () => {
+    // 模拟旧版本写入：打开记录和设备状态都没有 match_key
+    const openAt = iso(4 * 60_000);
+    insertRaw("am", "Books", openAt);
+    dbmod.db.run(
+      `INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title,
+        display_title, last_seen_at, extra, is_online, opened_at)
+       VALUES ('dev-am', 'Dev am', 'ios', 'Books', 'Books', '', '', ?, '{}', 1, ?)`,
+      [openAt, openAt]
+    );
+    const mail = await report("am", { app_id: "Mail", offline: true, timestamp: iso(4 * 60_000 - 1_000) });
+    expect(mail.json.ignored).toBe(true);
+    const books = await report("am", { app_id: "Books", offline: true, timestamp: iso(60_000) });
+    expect(books.json.offline).toBe(true);
+    expect((await deviceState("am"))!.is_online).toBe(0);
+    const segs = await timeline("am");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([["Books", 3, false]]);
+  });
+
+  test("用 e332006 生成的真实旧库升级：关闭 Books 后设备离线，时长正确", async () => {
+    // __fixtures__/e332006-books-open.db：用 e332006 的代码上报一次 Books 打开后的数据库
+    // （activities 没有 match_key，device_states 没有 opened_at）。时间平移到 4 分钟前。
+    const { Database } = await import("bun:sqlite");
+    const { copyFileSync } = await import("node:fs");
+    const up = mkdtempSync(join(tmpdir(), "ld-e332006-"));
+    const dbFile = join(up, "u.db");
+    copyFileSync(join(import.meta.dir, "__fixtures__", "e332006-books-open.db"), dbFile);
+    const openAt = iso(4 * 60_000);
+    const raw = new Database(dbFile);
+    expect(raw.query("SELECT name FROM pragma_table_info('device_states') WHERE name = 'opened_at'").get()).toBeNull();
+    raw.run("UPDATE activities SET started_at = ?", [openAt]);
+    raw.run("UPDATE device_states SET last_seen_at = ?", [openAt]);
+    raw.close();
+
+    const env = { ...process.env, DB_PATH: dbFile, HASH_SECRET: "test-secret", DEVICE_TOKEN_1: "tok-u:dev-u:Dev u:ios" };
+    for (let i = 2; i <= 40; i++) delete (env as Record<string, string | undefined>)[`DEVICE_TOKEN_${i}`];
+    const file = join(up, "run.ts");
+    const src = import.meta.dir;
+    writeFileSync(file, `
+      const { handleReport } = await import(${JSON.stringify(join(src, "routes/report.ts"))});
+      const { handleCurrent } = await import(${JSON.stringify(join(src, "routes/current.ts"))});
+      const { handleTimeline } = await import(${JSON.stringify(join(src, "routes/timeline.ts"))});
+      const rep = async (b) => (await handleReport(new Request("http://l/api/report", {
+        method: "POST", headers: { authorization: "Bearer tok-u" }, body: JSON.stringify(b),
+      }))).json();
+      const mail = await rep({ app_id: "Mail", offline: true, timestamp: ${JSON.stringify(iso(4 * 60_000 - 1_000))} });
+      const books = await rep({ app_id: "Books", offline: true, timestamp: ${JSON.stringify(iso(60_000))} });
+      const cur = await handleCurrent("127.0.0.1").json();
+      const day = new Date().toISOString().slice(0, 10);
+      const tl = await handleTimeline(new URL("http://l/api/timeline?date=" + day + "&tz=0&device_id=dev-u")).json();
+      console.log(JSON.stringify({ mail, books, online: cur.devices[0].is_online,
+        segs: tl.segments.map((s) => [s.app_id, s.duration_minutes]) }));
+    `);
+    const r = Bun.spawnSync(["bun", file], { env, cwd: up });
+    rmSync(up, { recursive: true, force: true });
+    expect(r.exitCode).toBe(0);
+    const out = JSON.parse(r.stdout.toString().trim().split("\n").at(-1)!);
+    expect(out.mail.ignored).toBe(true);
+    expect(out.books.offline).toBe(true);
+    expect(out.online).toBe(0);
+    expect(out.segs).toEqual([["Books", 3]]);
+  });
+
+  test("迟到的打开与它的关闭之间夹着很多对应不上的关闭：状态与时间线一致", async () => {
+    // Books 2 分钟前打开、1 分钟前关闭；关闭先到，其间还有 25 条对应不上的 Mail 关闭
+    expect((await report("an", { app_id: "Books", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    for (let i = 0; i < 25; i++) {
+      await report("an", { app_id: "Mail", offline: true, timestamp: iso(90_000 - i * 1_000) });
+    }
+    const open = await report("an", { app_id: "Books", timestamp: iso(2 * 60_000) });
+    expect(open.json.closed).toBe(true);
+    expect((await deviceState("an"))!.is_online).toBe(0);
+    const segs = await timeline("an");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([["Books", 1, false]]);
+  });
+
+  test("长会话的关闭比下一次打开晚一秒：A 结算到 B 打开的时刻，不按超时封顶", async () => {
+    await report("af", { app_id: "Maps", timestamp: iso(0) });
+    ageSession("af", 90); // Maps 已经开了 90 分钟（设备也因超时离线）
+    const close = await report("af", { app_id: "Maps", offline: true, timestamp: iso(1_000) });
+    expect(close.json.closed).toBe(true);
+    await report("af", { app_id: "Safari", timestamp: iso(2_000) });
+    const state = await deviceState("af");
+    expect([state!.app_id, state!.is_online]).toEqual(["Safari", 1]);
+    const segs = await timeline("af");
+    const maps = segs.find((s) => s.app_id === "Maps")!;
+    const safari = segs.find((s) => s.app_id === "Safari")!;
+    expect(maps.duration_minutes).toBe(90);
+    expect(maps.ended_at).toBe(safari.started_at);
+  });
+});
+
+describe("同一秒的打开与关闭", () => {
+  // 快捷指令时间戳只到秒：点开 App 随即划掉，打开与关闭落在同一秒
+  test("先到打开、再到同一秒的关闭：关闭结束这次打开，设备离线", async () => {
+    const t = iso(5_000);
+    await report("ao", { app_id: "Maps", timestamp: t });
+    const close = await report("ao", { app_id: "Maps", offline: true, timestamp: t });
+    expect(close.json.offline).toBe(true);
+    expect((await deviceState("ao"))!.is_online).toBe(0);
+    const segs = await timeline("ao");
+    expect(segs.filter((s) => s.ended_at === null)).toEqual([]);
+  });
+
+  test("同一秒的关闭先到、打开后到：打开随即视为已结束", async () => {
+    const t = iso(5_000);
+    expect((await report("ap", { app_id: "Maps", offline: true, timestamp: t })).json.ignored).toBe(true);
+    const open = await report("ap", { app_id: "Maps", timestamp: t });
+    expect(open.json.closed).toBe(true);
+    expect((await deviceState("ap"))!.is_online).toBe(0);
+  });
+
+  test("之前那次同应用会话没关，又在同一秒开关一次：关的是同一秒这次", async () => {
+    await report("aq", { app_id: "Maps", timestamp: iso(4 * 60_000) });
+    const t = iso(5_000);
+    await report("aq", { app_id: "Maps", timestamp: t });
+    const close = await report("aq", { app_id: "Maps", offline: true, timestamp: t });
+    expect(close.json.offline).toBe(true);
+    expect((await deviceState("aq"))!.is_online).toBe(0);
+    const segs = await timeline("aq");
+    expect(segs.filter((s) => s.ended_at === null)).toEqual([]);
+  });
+
+  test("切换 App 同一秒（关 A、开 B）不受影响：B 在线，A 结束于 B 打开", async () => {
+    await report("ar", { app_id: "Maps", timestamp: iso(2 * 60_000) });
+    const t = iso(5_000);
+    await report("ar", { app_id: "Safari", timestamp: t });
+    const close = await report("ar", { app_id: "Maps", offline: true, timestamp: t });
+    expect(close.json.closed).toBe(true);
+    const state = await deviceState("ar");
+    expect([state!.app_id, state!.is_online]).toEqual(["Safari", 1]);
+    const segs = await timeline("ar");
+    expect(segs.find((s) => s.app_id === "Maps")!.ended_at).toBe(t);
+  });
+});
+
+describe("非 iOS 显式关闭", () => {
+  test("心跳被 10 秒窗口去重后，显式关闭仍能让设备离线", async () => {
+    // 两次上报要落在同一个 10 秒去重窗口里
+    if (Date.now() % 10_000 > 7_000) await Bun.sleep(3_100);
+    await report("win5", { app_id: "notepad.exe", window_title: "a", timestamp: iso(4_000) });
+    await report("win5", { app_id: "notepad.exe", window_title: "a", timestamp: iso(1_000) });
+    const rows = dbmod.db
+      .query("SELECT COUNT(*) AS n FROM activities WHERE device_id = 'dev-win5'")
+      .get() as { n: number };
+    expect(rows.n).toBe(1);
+    const close = await report("win5", { app_id: "notepad.exe", offline: true });
+    expect(close.json.offline).toBe(true);
+    expect((await deviceState("win5"))!.is_online).toBe(0);
+  });
+});
+
+describe("时间线汇总", () => {
+  test("summary 按毫秒累加后取整，不逐段四舍五入", async () => {
+    // Maps / Safari 交替，每段 40 秒，最后关闭 Maps
+    const base = Date.now() - 10 * 60_000;
+    const at = (s: number) => new Date(base + s * 1000).toISOString();
+    ["Maps", "Safari", "Maps", "Safari", "Maps"].forEach((app, i) => insertEvent("as", app, at(i * 40)));
+    insertEvent("as", "__offline__", at(200), "Maps");
+    const day = new Date().toISOString().slice(0, 10);
+    const res = handleTimeline(new URL(`http://local/api/timeline?date=${day}&tz=0&device_id=dev-as`));
+    const body = (await res.json()) as { summary: Record<string, Record<string, number>> };
+    // Maps 120 秒 → 2 分钟、Safari 80 秒 → 1 分钟（逐段取整会是 3 和 2）
+    expect(body.summary["dev-as"]).toEqual({ Maps: 2, Safari: 1 });
   });
 });

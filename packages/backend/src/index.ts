@@ -19,11 +19,16 @@ import { scrubPrivateAppIds } from "./services/scrub-private";
 // Start scheduled cleanup tasks (import triggers setInterval registration)
 import "./services/cleanup";
 
-const scrubbed = scrubPrivateAppIds();
-if (scrubbed.activities + scrubbed.deviceStates > 0) {
-  console.log(
-    `[privacy] 已匿名化残留的私密应用原始标识：activities=${scrubbed.activities}, device_states=${scrubbed.deviceStates}`
-  );
+// 清理失败不能挡住启动：对外接口在输出时还会再匿名一次（toPublicApp）
+try {
+  const scrubbed = scrubPrivateAppIds();
+  if (scrubbed.activities + scrubbed.deviceStates > 0) {
+    console.log(
+      `[privacy] 已匿名化残留的私密应用原始标识：activities=${scrubbed.activities}, device_states=${scrubbed.deviceStates}`
+    );
+  }
+} catch (e: any) {
+  console.error("[privacy] 启动清理失败（不影响服务，对外输出仍会匿名）:", e?.message);
 }
 
 const configuredDeviceIds = getConfiguredDeviceIds();

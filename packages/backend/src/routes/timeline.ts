@@ -1,6 +1,4 @@
 import {
-  getActivityBefore,
-  getActivityFrom,
   getTimelineByRange,
   getTimelineByRangeAndDevice,
 } from "../db";
@@ -14,6 +12,7 @@ import {
   IOS_MIN_SEGMENT_MS,
   isOfflineMarker,
 } from "../services/ios";
+import { SessionTracker, loadReplayAfter, loadReplayBefore } from "../services/sessions";
 
 export function handleTimeline(url: URL): Response {
   const date = url.searchParams.get("date");
@@ -53,15 +52,16 @@ export function handleTimeline(url: URL): Response {
     : (getTimelineByRange.all(dayRange.start, dayRange.end) as ActivityRecord[]);
 
   // 跨日会话：当天的事件看不到"昨天的打开"和"明天的关闭"。每台设备再补读
-  // 日界线两侧各一条相邻事件，先按完整会话算段，最后再按当天范围裁剪。
+  // 日界线两侧各几条相邻事件，先按完整会话算段，最后再按当天范围裁剪。
   // （iOS 一段可长达 IOS_IDLE_MINUTES，23:55 打开、00:05 关闭应两天各记 5 分钟；
   // 有心跳的平台跨日段本就很短，裁剪后同样更准确。）
+  // 补读按会话边界取，不按条数（与上报接口同一套，见 services/sessions.ts）：
+  // 23:59:58 开 B、23:59:59 是 A 的错位关闭标记时，只补读一条会看不到 B 的打开；
+  // 日界线附近夹着很多对应不上的标记时，固定条数同样会漏掉真正的边界。
   const deviceIds = deviceId ? [deviceId] : getConfiguredDeviceIds();
   for (const id of deviceIds) {
-    const prev = getActivityBefore.get(id, dayRange.start) as ActivityRecord | null;
-    const next = getActivityFrom.get(id, dayRange.end) as ActivityRecord | null;
-    if (prev) activities.push(prev);
-    if (next) activities.push(next);
+    activities.push(...loadReplayBefore(id, dayRange.start));
+    activities.push(...loadReplayAfter(id, dayRange.end));
   }
   // 与数据库查询同一套顺序（见 db.ts EVENT_ORDER_ASC）：started_at → 同一时刻
   // 关闭先于打开 → 写入顺序。ISO 字符串（统一 toISOString 生成）按字典序即时间序。
@@ -75,33 +75,35 @@ export function handleTimeline(url: URL): Response {
 
   activities = activities.filter((activity) => isConfiguredDeviceId(activity.device_id));
 
+  // 每次打开是否被显式关闭、在何时关闭：与上报接口同一套规则（services/sessions.ts）。
+  // 关闭标记本身不成段；不属于任何打开的孤立标记直接忽略。
+  const sessions = new SessionTracker().feed(activities);
+  const opens = activities.filter((a) => !isOfflineMarker(a.app_id));
+
   // Build timeline segments with duration
   // Gap threshold: if time between two consecutive activities exceeds this,
   // the device was likely offline (sleep/shutdown). Agent heartbeats every 60s,
   // so a 2-minute gap means the device went away.
   // iOS 没有心跳（只在 App 打开/关闭时上报）：
-  //   - 下一条是显式关闭（离线标记）：会话按真实时长计入，上限 IOS_MAX_SESSION_MINUTES；
+  //   - 收到属于这次打开的关闭：结束于关闭时刻与下一次打开中较早者，按真实时长计入，
+  //     上限 IOS_MAX_SESSION_MINUTES（超出按 IDLE 结算）。切换 App 时关闭晚于下一次
+  //     打开一两秒，正好结束于下一次打开；
   //   - 否则（切到别的 App、或之后再无事件）：间隔在 IOS_IDLE_MINUTES 内整段计入，
   //     超出按 IDLE 封顶，与离线判定保持一致。
   const GAP_THRESHOLD_MS = 2 * 60 * 1000;
-  const gapPolicy = (platform: string, nextIsClose: boolean) =>
+  const gapPolicy = (platform: string) =>
     platform === "ios"
-      ? nextIsClose
-        ? { threshold: IOS_MAX_SESSION_MS, cap: IOS_IDLE_MS }
-        : { threshold: IOS_IDLE_MS, cap: IOS_IDLE_MS }
+      ? { threshold: IOS_IDLE_MS, cap: IOS_IDLE_MS }
       : { threshold: GAP_THRESHOLD_MS, cap: 60_000 };
 
-  // Find the next activity for every device in one reverse pass. The former
+  // Find the next open for every device in one reverse pass. The former
   // nested forward search was O(n²) for interleaved device timelines.
-  const nextStartedAt = new Array<string | null>(activities.length).fill(null);
-  const nextIsClose = new Array<boolean>(activities.length).fill(false);
+  const nextStartedAt = new Array<string | null>(opens.length).fill(null);
   const nextByDevice = new Map<string, ActivityRecord>();
-  for (let i = activities.length - 1; i >= 0; i--) {
-    const activity = activities[i];
+  for (let i = opens.length - 1; i >= 0; i--) {
+    const activity = opens[i];
     if (!activity) continue;
-    const next = nextByDevice.get(activity.device_id);
-    nextStartedAt[i] = next?.started_at ?? null;
-    nextIsClose[i] = !!next && isOfflineMarker(next.app_id);
+    nextStartedAt[i] = nextByDevice.get(activity.device_id)?.started_at ?? null;
     nextByDevice.set(activity.device_id, activity);
   }
 
@@ -110,11 +112,9 @@ export function handleTimeline(url: URL): Response {
   const spans: Span[] = [];
   // iOS：每个设备最后一个输出段，用于合并相邻同应用段（重复的"打开"事件）
   const lastIosSpan = new Map<string, Span>();
-  for (let i = 0; i < activities.length; i++) {
-    const a = activities[i];
+  for (let i = 0; i < opens.length; i++) {
+    const a = opens[i];
     if (!a) continue;
-    // 离线标记只用来给上一段封口（已通过 nextStartedAt 生效），本身不成段
-    if (isOfflineMarker(a.app_id)) continue;
     // 私密应用对外统一为 private（历史数据可能仍是原始 ID）；合并也按对外 ID 进行
     const pub = toPublicApp(a.app_id, a.platform, a.app_name, a.display_title);
     let endedAt = nextStartedAt[i] ?? null;
@@ -125,13 +125,30 @@ export function handleTimeline(url: URL): Response {
     let endMs = endedAt ? new Date(endedAt).getTime() : startMs;
     if (isNaN(endMs)) endMs = startMs;
 
-    // If the gap to the next activity exceeds the threshold, the device was
-    // offline in between. Cap this segment's end to 1 minute after its start
-    // (approximate last heartbeat window) instead of spanning the full gap.
-    const gap = gapPolicy(a.platform, nextIsClose[i] ?? false);
-    if (endedAt && endMs - startMs > gap.threshold) {
-      endMs = startMs + gap.cap;
+    // 显式关闭：结束于关闭与下一次打开中较早者
+    const closedAtMs = sessions.get(a)?.closedAtMs ?? null;
+    if (closedAtMs !== null && (!endedAt || closedAtMs < endMs)) {
+      endMs = closedAtMs;
       endedAt = new Date(endMs).toISOString();
+    }
+
+    if (closedAtMs !== null && a.platform === "ios") {
+      // iOS 没有心跳，关闭事件是唯一的会话终点证据：按真实时长计入（有上限）
+      if (endMs - startMs > IOS_MAX_SESSION_MS) {
+        endMs = startMs + IOS_IDLE_MS;
+        endedAt = new Date(endMs).toISOString();
+      }
+    } else {
+      // 其他平台有心跳：即使收到显式关闭，间隔超过阈值也说明中途已离开，
+      // 仍按心跳规则封顶（09:00 上报后再无心跳、09:45 才关闭，只记 1 分钟）。
+      // If the gap to the next activity exceeds the threshold, the device was
+      // offline in between. Cap this segment's end to 1 minute after its start
+      // (approximate last heartbeat window) instead of spanning the full gap.
+      const gap = gapPolicy(a.platform);
+      if (endedAt && endMs - startMs > gap.threshold) {
+        endMs = startMs + gap.cap;
+        endedAt = new Date(endMs).toISOString();
+      }
     }
 
     // iOS 的最后一段（之后再没有任何事件）：没收到关闭事件，就按超时点结算；
@@ -182,6 +199,9 @@ export function handleTimeline(url: URL): Response {
   // 按当天 [dayStart, dayEnd) 裁剪：完全落在当天之外的段丢弃，
   // 跨界的段把起止截到日界线上，时长按截后的区间计算。
   const segments: TimelineSegment[] = [];
+  // summary 按毫秒累加后再取整：逐段四舍五入再相加，短段多时误差会累积
+  // （30–89 秒的段每段都记 1 分钟）
+  const totalMsByDevice = new Map<string, Map<string, number>>();
   for (const { seg, startMs, endMs } of visibleSpans) {
     if (startMs >= dayEndMs) continue; // 明天的段（补读的相邻事件）
     if (startMs < dayStartMs && endMs <= dayStartMs) continue; // 昨天就结束了
@@ -189,24 +209,24 @@ export function handleTimeline(url: URL): Response {
     const clipEnd = Math.min(endMs, dayEndMs);
     if (clipStart !== startMs) seg.started_at = new Date(clipStart).toISOString();
     if (clipEnd !== endMs) seg.ended_at = new Date(clipEnd).toISOString();
-    seg.duration_minutes = Math.max(0, Math.round((clipEnd - clipStart) / 60000));
+    const clipMs = Math.max(0, clipEnd - clipStart);
+    seg.duration_minutes = Math.round(clipMs / 60000);
     segments.push(seg);
+
+    let appMap = totalMsByDevice.get(seg.device_id);
+    if (!appMap) {
+      appMap = new Map();
+      totalMsByDevice.set(seg.device_id, appMap);
+    }
+    appMap.set(seg.app_name, (appMap.get(seg.app_name) || 0) + clipMs);
   }
 
   // Build summary: total minutes per app per device
-  const summaryNested = new Map<string, Map<string, number>>();
-  for (const s of segments) {
-    let appMap = summaryNested.get(s.device_id);
-    if (!appMap) {
-      appMap = new Map();
-      summaryNested.set(s.device_id, appMap);
-    }
-    appMap.set(s.app_name, (appMap.get(s.app_name) || 0) + s.duration_minutes);
-  }
-
   const summary: Record<string, Record<string, number>> = {};
-  for (const [devId, appMap] of summaryNested) {
-    summary[devId] = Object.fromEntries(appMap);
+  for (const [devId, appMap] of totalMsByDevice) {
+    summary[devId] = Object.fromEntries(
+      Array.from(appMap, ([app, ms]) => [app, Math.round(ms / 60000)])
+    );
   }
 
   return Response.json({ date, segments, summary });

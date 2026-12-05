@@ -32,6 +32,20 @@ export function useDashboard(dashboardId?: string) {
     if (!selectedDate) setSelectedDate(todayStr());
   }, [selectedDate]);
 
+  // 页面开着跨过午夜：正在看"今天"的话跟着切到新的一天；看的是历史日期则不动
+  const lastToday = useRef("");
+  useEffect(() => {
+    lastToday.current = todayStr();
+    const id = setInterval(() => {
+      const today = todayStr();
+      if (today === lastToday.current) return;
+      const previous = lastToday.current;
+      lastToday.current = today;
+      setSelectedDate((date) => (date === previous ? today : date));
+    }, 30_000);
+    return () => clearInterval(id);
+  }, []);
+
   useEffect(() => {
     if (!selectedDate) return;
 
