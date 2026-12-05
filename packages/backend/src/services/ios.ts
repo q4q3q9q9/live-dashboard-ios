@@ -52,6 +52,20 @@ function parseSeconds(name: string, fallback: number): number {
   return Math.min(Math.floor(n), 3600);
 }
 export const IOS_MIN_SEGMENT_SECONDS = parseSeconds("IOS_MIN_SEGMENT_SECONDS", 30);
+
+/**
+ * App 关闭后，设备过多久才显示离线（秒，默认 30，0 为立即）。只影响面板上的在线状态，
+ * 时间线仍在关闭时刻结束这一段。期间又打开别的 App 就一直保持在线，不会闪一下离线。
+ * 无条件离线（*，锁屏 / 睡眠）不受影响，立即离线。
+ */
+const OFFLINE_GRACE_DEFAULT = 30;
+parseSeconds("IOS_OFFLINE_GRACE_SECONDS", OFFLINE_GRACE_DEFAULT); // 启动时检查一次，非法值在此告警
+export function iosOfflineGraceMs(): number {
+  const raw = process.env.IOS_OFFLINE_GRACE_SECONDS;
+  const n = raw === undefined || raw === "" ? OFFLINE_GRACE_DEFAULT : Number(raw);
+  if (!Number.isFinite(n) || n < 0) return OFFLINE_GRACE_DEFAULT * 1000;
+  return Math.min(Math.floor(n), 3600) * 1000;
+}
 export const IOS_MIN_SEGMENT_MS = IOS_MIN_SEGMENT_SECONDS * 1000;
 
 /**

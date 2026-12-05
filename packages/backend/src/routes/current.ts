@@ -6,7 +6,10 @@ import { isConfiguredDeviceId } from "../middleware/auth";
 
 // Prepare records for public API: strip window_title, parse extra JSON
 function preparePublicDevices(devices: DeviceState[]) {
-  return devices.map(({ window_title, extra, match_key, opened_at, closed_at, closed_all_at, ...rest }) => {
+  const nowIso = new Date().toISOString();
+  return devices.map(({ window_title, extra, match_key, opened_at, offline_after, closed_at, closed_all_at, ...rest }) => {
+    // 计划离线时间已到：定时任务最多每分钟才跑一次，这里按时刻即时判断
+    if (rest.is_online && offline_after && offline_after <= nowIso) rest.is_online = 0;
     let parsedExtra: Record<string, unknown> = {};
     try {
       parsedExtra = extra ? JSON.parse(extra) : {};

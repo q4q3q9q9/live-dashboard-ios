@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an", "ao", "ap", "aq", "ar", "as"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an", "ao", "ap", "aq", "ar", "as", "at", "au", "av", "aw", "ax", "ay", "p1", "p2", "p3", "p4", "p5", "p6"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -20,6 +20,8 @@ process.env.HASH_SECRET = "test-secret";
 process.env.IOS_IDLE_MINUTES = "30";
 process.env.IOS_MAX_SESSION_MINUTES = "240";
 process.env.IOS_MIN_SEGMENT_SECONDS = "30";
+// 离线宽限期：原有用例按"关闭即离线"写，统一设 0；宽限期用例里临时改它
+process.env.IOS_OFFLINE_GRACE_SECONDS = "0";
 DEVICES.forEach((d, i) => {
   process.env[`DEVICE_TOKEN_${i + 1}`] = `tok-${d}:dev-${d}:Dev ${d}:ios`;
 });
@@ -955,5 +957,112 @@ describe("时间线汇总", () => {
     const body = (await res.json()) as { summary: Record<string, Record<string, number>> };
     // Maps 120 秒 → 2 分钟、Safari 80 秒 → 1 分钟（逐段取整会是 3 和 2）
     expect(body.summary["dev-as"]).toEqual({ Maps: 2, Safari: 1 });
+  });
+});
+
+describe("关闭后的离线宽限期", () => {
+  async function withGrace(seconds: string, fn: () => Promise<void>) {
+    process.env.IOS_OFFLINE_GRACE_SECONDS = seconds;
+    try {
+      await fn();
+    } finally {
+      process.env.IOS_OFFLINE_GRACE_SECONDS = "0";
+    }
+  }
+
+  test("关闭后宽限期内仍显示在线，到点后离线", async () => {
+    await withGrace("30", async () => {
+      await report("at", { app_id: "Maps", timestamp: iso(60_000) });
+      const close = await report("at", { app_id: "Maps", offline: true, timestamp: iso(10_000) });
+      expect(close.json.offline).toBe(true);
+      expect((await deviceState("at"))!.is_online).toBe(1);
+      // 时间线不受影响：这一段在关闭时刻就结束了
+      expect((await timeline("at")).filter((s) => s.ended_at === null)).toEqual([]);
+      // 把计划离线时间挪到过去：读接口立即判离线，定时任务也会落库
+      dbmod.db.run(`UPDATE device_states SET offline_after = ? WHERE device_id = 'dev-at'`, [iso(1_000)]);
+      expect((await deviceState("at"))!.is_online).toBe(0);
+      dbmod.markOfflineDevices.run(60);
+      const row = dbmod.getDeviceState.get("dev-at") as { is_online: number };
+      expect(row.is_online).toBe(0);
+    });
+  });
+
+  test("宽限期内打开别的 App：一直在线，不会到点离线", async () => {
+    await withGrace("30", async () => {
+      await report("au", { app_id: "Maps", timestamp: iso(60_000) });
+      await report("au", { app_id: "Maps", offline: true, timestamp: iso(10_000) });
+      await report("au", { app_id: "Safari", timestamp: iso(5_000) });
+      const row = dbmod.getDeviceState.get("dev-au") as { offline_after: string; is_online: number };
+      expect([row.offline_after, row.is_online]).toEqual(["", 1]);
+    });
+  });
+
+  test("关闭事件本身已超过宽限期（迟到）：立即离线", async () => {
+    await withGrace("30", async () => {
+      await report("av", { app_id: "Maps", timestamp: iso(2 * 60_000) });
+      await report("av", { app_id: "Maps", offline: true, timestamp: iso(60_000) });
+      expect((await deviceState("av"))!.is_online).toBe(0);
+    });
+  });
+
+  test("* 先到、更早的打开后到：同样立即离线，不套宽限期", async () => {
+    await withGrace("30", async () => {
+      expect((await report("ax", { app_id: "*", offline: true, timestamp: iso(1_000) })).json.ignored).toBe(true);
+      const open = await report("ax", { app_id: "Maps", timestamp: iso(10_000) });
+      expect(open.json.closed).toBe(true);
+      expect((await deviceState("ax"))!.is_online).toBe(0);
+    });
+  });
+
+  test("空闲超时落在宽限期内：定时任务不提前判离线，宽限期内打开别的 App 一直在线", async () => {
+    await withGrace("30", async () => {
+      await report("ay", { app_id: "Maps", timestamp: iso(60_000) });
+      await report("ay", { app_id: "Maps", offline: true, timestamp: iso(5_000) });
+      // 打开时刻的 last_seen_at 已超过 IOS_IDLE_MINUTES（测试里为 30 分钟）
+      dbmod.db.run(`UPDATE device_states SET last_seen_at = ? WHERE device_id = 'dev-ay'`, [iso(31 * 60_000)]);
+      dbmod.markOfflineDevices.run(30);
+      expect((dbmod.getDeviceState.get("dev-ay") as { is_online: number }).is_online).toBe(1);
+      await report("ay", { app_id: "Safari", timestamp: iso(1_000) });
+      const row = dbmod.getDeviceState.get("dev-ay") as { is_online: number; app_id: string };
+      expect([row.app_id, row.is_online]).toEqual(["Safari", 1]);
+    });
+  });
+
+  // 打开 Maps（60 秒前）→ 关闭 Maps（5 秒前，仍在宽限期内）→ 睡眠 *（1 秒前）
+  // 六种送达顺序：设备都应立即离线；时间线里 Maps 都结束于普通关闭的时刻。
+  const ORDERS: Array<Array<"open" | "close" | "sleep">> = [
+    ["open", "close", "sleep"],
+    ["open", "sleep", "close"],
+    ["close", "open", "sleep"],
+    ["close", "sleep", "open"],
+    ["sleep", "open", "close"],
+    ["sleep", "close", "open"],
+  ];
+  ORDERS.forEach((order, i) => {
+    test(`打开 / 关闭 / 睡眠按「${order.join(" → ")}」送达：立即离线，时间线结束于关闭`, async () => {
+      await withGrace("30", async () => {
+        const dev = `p${i + 1}`;
+        const openAt = iso(60_000);
+        const closeAt = iso(5_000);
+        const sleepAt = iso(1_000);
+        const bodies = {
+          open: { app_id: "Maps", timestamp: openAt },
+          close: { app_id: "Maps", offline: true, timestamp: closeAt },
+          sleep: { app_id: "*", offline: true, timestamp: sleepAt },
+        };
+        for (const kind of order) await report(dev, bodies[kind]);
+        expect((await deviceState(dev))!.is_online).toBe(0);
+        const maps = (await timeline(dev)).find((s) => s.app_id === "Maps")!;
+        expect(maps.ended_at).toBe(closeAt);
+      });
+    });
+  });
+
+  test("无条件离线 * 不等宽限期", async () => {
+    await withGrace("30", async () => {
+      await report("aw", { app_id: "Maps", timestamp: iso(60_000) });
+      await report("aw", { app_id: "*", offline: true, timestamp: iso(1_000) });
+      expect((await deviceState("aw"))!.is_online).toBe(0);
+    });
   });
 });

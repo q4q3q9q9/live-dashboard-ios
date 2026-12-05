@@ -6,6 +6,16 @@ interface Props {
   displayName?: string;
 }
 
+// 离线时的文案按设备类型区分：手机 / 平板不在用，就不该说"不在电脑前"。
+// iPhone 与 iPad 的平台都是 ios，平板只能按设备名判断。
+function awayText(device: DeviceState | undefined): string {
+  if (!device) return "不在电脑前喵~";
+  if (device.platform === "ios" || device.platform === "android") {
+    return /ipad|pad|平板|tablet/i.test(device.device_name) ? "没在玩平板喵~" : "没在玩手机喵~";
+  }
+  return "不在电脑前喵~";
+}
+
 export default function CurrentStatus({ device, displayName: displayNameProp }: Props) {
   const { displayName: configDisplayName } = useConfig();
   const displayName = displayNameProp ?? configDisplayName;
@@ -77,7 +87,7 @@ export default function CurrentStatus({ device, displayName: displayNameProp }: 
           <div className="py-1">
             <p className="text-xl mb-1">(-.-)zzZ</p>
             <p className="text-sm text-[var(--color-text-muted)]">
-              {displayName} 不在电脑前喵~
+              {displayName} {awayText(device)}
             </p>
           </div>
         )}

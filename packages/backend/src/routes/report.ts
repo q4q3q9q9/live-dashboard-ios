@@ -13,9 +13,15 @@ import {
   getDedupedActivity,
   getFirstOpenFrom,
   setDeviceOffline,
+  scheduleDeviceOffline,
   db,
 } from "../db";
-import { IOS_MAX_SESSION_MS, OFFLINE_MARKER_APP_ID, UNCONDITIONAL_CLOSE_KEY } from "../services/ios";
+import {
+  IOS_MAX_SESSION_MS,
+  OFFLINE_MARKER_APP_ID,
+  UNCONDITIONAL_CLOSE_KEY,
+  iosOfflineGraceMs,
+} from "../services/ios";
 import { SessionTracker, loadEventsAt, loadReplayAfter, loadReplayBefore } from "../services/sessions";
 import type { ActivityRecord, DeviceState } from "../types";
 import { invalidBody, isJsonObject } from "../services/body";
@@ -155,6 +161,18 @@ export async function handleReport(req: Request): Promise<Response> {
       key
     );
 
+  // 关闭 App 结束了设备当前会话：iOS 等宽限期过了才显示离线（期间打开别的 App 就不会闪离线），
+  // 宽限期从关闭事件的时刻算起；其他平台有心跳，立即离线。
+  const goOffline = (closedAtMs: number) => {
+    const graceMs = device.platform === "ios" ? iosOfflineGraceMs() : 0;
+    const at = closedAtMs + graceMs;
+    if (graceMs > 0 && at > Date.now()) {
+      scheduleDeviceOffline.run(new Date(at).toISOString(), device.device_id);
+    } else {
+      setDeviceOffline.run(new Date().toISOString(), device.device_id);
+    }
+  };
+
   if (body.offline === true) {
     const now = new Date().toISOString();
 
@@ -259,7 +277,7 @@ export async function handleReport(req: Request): Promise<Response> {
     try {
       db.transaction(() => {
         insertMarker(matchKey);
-        if (isCurrentSession && state!.is_online) setDeviceOffline.run(now, device.device_id);
+        if (isCurrentSession && state!.is_online) goOffline(eventMs);
       })();
     } catch (e: any) {
       console.error("[report] Offline update error:", e.message);
@@ -344,6 +362,8 @@ export async function handleReport(req: Request): Promise<Response> {
     // 决定它是否覆盖当前状态。
     let isStaleOpen = false;
     let closedLater = false;
+    let closedAtMs = 0;
+    let unconditionalAfter = false;
     try {
       db.transaction(() => {
         const inserted = insertIosEvent.run(
@@ -363,14 +383,31 @@ export async function handleReport(req: Request): Promise<Response> {
           ...loadReplayBefore(device.device_id, startedAt),
           ...loadReplayAfter(device.device_id, startedAt, ownId),
         ];
-        const sessions = new SessionTracker().feed(events);
+        const tracker = new SessionTracker();
+        const sessions = tracker.feed(events);
         for (const [event, session] of sessions) {
-          if (event.id === ownId) closedLater = session.closedAtMs !== null;
+          if (event.id === ownId && session.closedAtMs !== null) {
+            closedLater = true;
+            closedAtMs = session.closedAtMs;
+          }
+        }
+        // 这次打开之后、下一次打开之前出现过无条件离线 *（锁屏 / 睡眠）：设备已经离线，
+        // 立即生效、不等宽限期。* 可能直接结束了这次打开，也可能晚于结束它的普通关闭
+        // （打开 → 关闭 → *，打开最后送达）——两种情况都一样。时间线不受影响，
+        // 这一段仍在结束它的那条关闭处截止。同一时刻的 * 排在打开之前，属于上一个会话。
+        const ownIndex = events.findIndex((e) => e.id === ownId);
+        for (const e of events.slice(ownIndex + 1)) {
+          if (e.app_id !== OFFLINE_MARKER_APP_ID) break; // 下一次打开
+          if (e.match_key === UNCONDITIONAL_CLOSE_KEY) {
+            unconditionalAfter = true;
+            break;
+          }
         }
         isStaleOpen = Number.isFinite(openedMs) && eventMs < openedMs;
         if (!isStaleOpen) {
           upsertDeviceState.run(...stateArgs);
-          if (closedLater) setDeviceOffline.run(new Date().toISOString(), device.device_id);
+          if (unconditionalAfter) setDeviceOffline.run(new Date().toISOString(), device.device_id);
+          else if (closedLater) goOffline(closedAtMs);
         }
       })();
     } catch (e: any) {
@@ -378,7 +415,11 @@ export async function handleReport(req: Request): Promise<Response> {
       return retryableError();
     }
     return Response.json(
-      isStaleOpen ? { ok: true, stale: true } : closedLater ? { ok: true, closed: true } : { ok: true }
+      isStaleOpen
+        ? { ok: true, stale: true }
+        : closedLater || unconditionalAfter
+          ? { ok: true, closed: true }
+          : { ok: true }
     );
   }
 
