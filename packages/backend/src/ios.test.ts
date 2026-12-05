@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an", "ao", "ap", "aq", "ar", "as", "at", "au", "av", "aw"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an", "ao", "ap", "aq", "ar", "as", "at", "au", "av", "aw", "ax", "ay"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -1002,6 +1002,29 @@ describe("关闭后的离线宽限期", () => {
       await report("av", { app_id: "Maps", timestamp: iso(2 * 60_000) });
       await report("av", { app_id: "Maps", offline: true, timestamp: iso(60_000) });
       expect((await deviceState("av"))!.is_online).toBe(0);
+    });
+  });
+
+  test("* 先到、更早的打开后到：同样立即离线，不套宽限期", async () => {
+    await withGrace("30", async () => {
+      expect((await report("ax", { app_id: "*", offline: true, timestamp: iso(1_000) })).json.ignored).toBe(true);
+      const open = await report("ax", { app_id: "Maps", timestamp: iso(10_000) });
+      expect(open.json.closed).toBe(true);
+      expect((await deviceState("ax"))!.is_online).toBe(0);
+    });
+  });
+
+  test("空闲超时落在宽限期内：定时任务不提前判离线，宽限期内打开别的 App 一直在线", async () => {
+    await withGrace("30", async () => {
+      await report("ay", { app_id: "Maps", timestamp: iso(60_000) });
+      await report("ay", { app_id: "Maps", offline: true, timestamp: iso(5_000) });
+      // 打开时刻的 last_seen_at 已超过 IOS_IDLE_MINUTES（测试里为 30 分钟）
+      dbmod.db.run(`UPDATE device_states SET last_seen_at = ? WHERE device_id = 'dev-ay'`, [iso(31 * 60_000)]);
+      dbmod.markOfflineDevices.run(30);
+      expect((dbmod.getDeviceState.get("dev-ay") as { is_online: number }).is_online).toBe(1);
+      await report("ay", { app_id: "Safari", timestamp: iso(1_000) });
+      const row = dbmod.getDeviceState.get("dev-ay") as { is_online: number; app_id: string };
+      expect([row.app_id, row.is_online]).toEqual(["Safari", 1]);
     });
   });
 

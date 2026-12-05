@@ -363,6 +363,7 @@ export async function handleReport(req: Request): Promise<Response> {
     let isStaleOpen = false;
     let closedLater = false;
     let closedAtMs = 0;
+    let closedByUnconditional = false;
     try {
       db.transaction(() => {
         const inserted = insertIosEvent.run(
@@ -382,17 +383,25 @@ export async function handleReport(req: Request): Promise<Response> {
           ...loadReplayBefore(device.device_id, startedAt),
           ...loadReplayAfter(device.device_id, startedAt, ownId),
         ];
-        const sessions = new SessionTracker().feed(events);
+        const tracker = new SessionTracker();
+        const sessions = tracker.feed(events);
         for (const [event, session] of sessions) {
           if (event.id === ownId && session.closedAtMs !== null) {
             closedLater = true;
             closedAtMs = session.closedAtMs;
           }
         }
+        // 结束它的是不是无条件离线 *：* 不等宽限期，两种送达顺序下都立即离线
+        for (const [marker, session] of tracker.closedBy) {
+          if (session.event.id === ownId && marker.match_key === UNCONDITIONAL_CLOSE_KEY) {
+            closedByUnconditional = true;
+          }
+        }
         isStaleOpen = Number.isFinite(openedMs) && eventMs < openedMs;
         if (!isStaleOpen) {
           upsertDeviceState.run(...stateArgs);
-          if (closedLater) goOffline(closedAtMs);
+          if (closedByUnconditional) setDeviceOffline.run(new Date().toISOString(), device.device_id);
+          else if (closedLater) goOffline(closedAtMs);
         }
       })();
     } catch (e: any) {
