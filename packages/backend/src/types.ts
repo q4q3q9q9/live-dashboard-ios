@@ -50,6 +50,7 @@ export interface DeviceState {
   extra: string; // JSON string
   match_key?: string; // server-only, never exposed
   opened_at?: string; // server-only, never exposed
+  offline_after?: string; // server-only, never exposed (scheduled offline time)
   closed_at?: string; // server-only, never exposed (deprecated, unused)
   closed_all_at?: string; // server-only, never exposed (deprecated, migrated to markers)
 }

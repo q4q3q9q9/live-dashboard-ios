@@ -100,6 +100,12 @@ if (!columnExists("device_states", "opened_at")) {
   db.run("ALTER TABLE device_states ADD COLUMN opened_at TEXT DEFAULT ''");
 }
 
+// device_states.offline_after — 计划离线时间（iOS 关闭 App 后的宽限期，见 services/ios.ts）。
+// 到点前仍显示在线；期间有新的打开会清空它。不出现在对外接口里。
+if (!columnExists("device_states", "offline_after")) {
+  db.run("ALTER TABLE device_states ADD COLUMN offline_after TEXT DEFAULT ''");
+}
+
 // device_states.closed_at — 已停用（保留列以兼容已有数据库）。"打开"是否已被更晚的
 // 关闭结束，现在由 report.ts 按事件重放判断（services/sessions.ts），不再看这一列。
 if (!columnExists("device_states", "closed_at")) {
@@ -298,6 +304,7 @@ export const upsertDeviceState = db.prepare(`
     extra = excluded.extra,
     match_key = excluded.match_key,
     opened_at = excluded.opened_at,
+    offline_after = '',
     is_online = 1
 `);
 
@@ -329,7 +336,9 @@ export const markOfflineDevices = db.prepare(`
        OR datetime(last_seen_at) < datetime(
             'now',
             CASE WHEN platform = 'ios' THEN '-' || ? || ' minutes' ELSE '-1 minute' END
-          ))
+          )
+       OR (offline_after IS NOT NULL AND offline_after != ''
+           AND offline_after <= strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))
 `);
 
 export const getDeviceState = db.prepare(`
@@ -338,7 +347,12 @@ export const getDeviceState = db.prepare(`
 
 // 显式离线：保留当前应用信息，只翻转在线状态并刷新 last_seen_at
 export const setDeviceOffline = db.prepare(`
-  UPDATE device_states SET is_online = 0, last_seen_at = ? WHERE device_id = ?
+  UPDATE device_states SET is_online = 0, offline_after = '', last_seen_at = ? WHERE device_id = ?
+`);
+
+// 计划离线：到 offline_after 时刻才算离线（读接口与定时任务都会按它判断）
+export const scheduleDeviceOffline = db.prepare(`
+  UPDATE device_states SET offline_after = ? WHERE device_id = ?
 `);
 
 export const cleanupOldActivities = db.prepare(`

@@ -17,6 +17,8 @@ IOS_IDLE_MINUTES=60
 IOS_MAX_SESSION_MINUTES=240
 # 可选：时间线宽容度，短于多少秒的段不单独显示，默认 30，设 0 关闭
 IOS_MIN_SEGMENT_SECONDS=30
+# 可选：关闭 App 后多少秒才显示离线（期间打开别的 App 不会闪离线），默认 30，设 0 立即离线
+IOS_OFFLINE_GRACE_SECONDS=30
 ```
 
 > 仓库自带的 compose 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6`、`IOS_IDLE_MINUTES` 和 `IOS_MAX_SESSION_MINUTES`；
@@ -57,7 +59,7 @@ IOS_MIN_SEGMENT_SECONDS=30
 ```
 
 - 关闭事件对应"它之前最近的那一次打开"（切换 App 时的例外见下）。那次打开是同一个 App，就在时间线里给那一段封口（返回 `closed: true`）；
-  那次会话正是设备当前会话、且设备在线时，同时把设备置为离线（返回 `offline: true`）。此刻对应不上任何打开（或只对应到一次早已超时的旧会话）时返回 `ignored: true`，但这条关闭仍会存下来：
+  那次会话正是设备当前会话、且设备在线时，同时把设备置为离线（返回 `offline: true`；等 `IOS_OFFLINE_GRACE_SECONDS` 秒后才显示离线，期间打开别的 App 就一直在线）。此刻对应不上任何打开（或只对应到一次早已超时的旧会话）时返回 `ignored: true`，但这条关闭仍会存下来：
   它自己的打开如果晚到，补到时会和它配对。（只对 iOS；有心跳的平台不暂存对应不上的关闭。）
   - 切换 App 时"A 关闭"晚于"B 打开"到达也没关系：A 的时长照样补齐，B 保持在线。
   - 切换 App 时"A 关闭"的时间戳比"B 打开"晚一两秒（10 秒内）也没关系，不管哪条先到：A 的关闭仍归属 A，

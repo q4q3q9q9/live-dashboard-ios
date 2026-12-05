@@ -13,9 +13,15 @@ import {
   getDedupedActivity,
   getFirstOpenFrom,
   setDeviceOffline,
+  scheduleDeviceOffline,
   db,
 } from "../db";
-import { IOS_MAX_SESSION_MS, OFFLINE_MARKER_APP_ID, UNCONDITIONAL_CLOSE_KEY } from "../services/ios";
+import {
+  IOS_MAX_SESSION_MS,
+  OFFLINE_MARKER_APP_ID,
+  UNCONDITIONAL_CLOSE_KEY,
+  iosOfflineGraceMs,
+} from "../services/ios";
 import { SessionTracker, loadEventsAt, loadReplayAfter, loadReplayBefore } from "../services/sessions";
 import type { ActivityRecord, DeviceState } from "../types";
 import { invalidBody, isJsonObject } from "../services/body";
@@ -155,6 +161,18 @@ export async function handleReport(req: Request): Promise<Response> {
       key
     );
 
+  // 关闭 App 结束了设备当前会话：iOS 等宽限期过了才显示离线（期间打开别的 App 就不会闪离线），
+  // 宽限期从关闭事件的时刻算起；其他平台有心跳，立即离线。
+  const goOffline = (closedAtMs: number) => {
+    const graceMs = device.platform === "ios" ? iosOfflineGraceMs() : 0;
+    const at = closedAtMs + graceMs;
+    if (graceMs > 0 && at > Date.now()) {
+      scheduleDeviceOffline.run(new Date(at).toISOString(), device.device_id);
+    } else {
+      setDeviceOffline.run(new Date().toISOString(), device.device_id);
+    }
+  };
+
   if (body.offline === true) {
     const now = new Date().toISOString();
 
@@ -259,7 +277,7 @@ export async function handleReport(req: Request): Promise<Response> {
     try {
       db.transaction(() => {
         insertMarker(matchKey);
-        if (isCurrentSession && state!.is_online) setDeviceOffline.run(now, device.device_id);
+        if (isCurrentSession && state!.is_online) goOffline(eventMs);
       })();
     } catch (e: any) {
       console.error("[report] Offline update error:", e.message);
@@ -344,6 +362,7 @@ export async function handleReport(req: Request): Promise<Response> {
     // 决定它是否覆盖当前状态。
     let isStaleOpen = false;
     let closedLater = false;
+    let closedAtMs = 0;
     try {
       db.transaction(() => {
         const inserted = insertIosEvent.run(
@@ -365,12 +384,15 @@ export async function handleReport(req: Request): Promise<Response> {
         ];
         const sessions = new SessionTracker().feed(events);
         for (const [event, session] of sessions) {
-          if (event.id === ownId) closedLater = session.closedAtMs !== null;
+          if (event.id === ownId && session.closedAtMs !== null) {
+            closedLater = true;
+            closedAtMs = session.closedAtMs;
+          }
         }
         isStaleOpen = Number.isFinite(openedMs) && eventMs < openedMs;
         if (!isStaleOpen) {
           upsertDeviceState.run(...stateArgs);
-          if (closedLater) setDeviceOffline.run(new Date().toISOString(), device.device_id);
+          if (closedLater) goOffline(closedAtMs);
         }
       })();
     } catch (e: any) {
