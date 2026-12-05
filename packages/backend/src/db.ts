@@ -215,10 +215,37 @@ export const insertIosEvent = db.prepare(`
 export const EVENT_ORDER_ASC = "started_at ASC, (app_id = '__offline__') DESC, id ASC";
 export const EVENT_ORDER_DESC = "started_at DESC, (app_id = '__offline__') ASC, id DESC";
 
-/** 某设备严格早于 ts 的最近 N 条事件（按时间倒序）。关闭事件、跨日时间线都要回看几条才能确定会话归属 */
-export const getEventsBefore = db.prepare(`
-  SELECT * FROM activities WHERE device_id = ? AND started_at < ?
-  ORDER BY ${EVENT_ORDER_DESC} LIMIT ?
+// ── 会话重放用的查询（按会话边界取，不按条数：中间夹多少条无关记录都不影响）──
+// 用法见 services/sessions.ts 的 loadReplayBefore / loadReplayAfter。
+
+/** 某设备严格早于 ts 的第 (offset+1) 近的"打开"的时间（离线标记不算） */
+export const getNthOpenBefore = db.prepare(`
+  SELECT started_at FROM activities
+  WHERE device_id = ? AND started_at < ? AND app_id != '__offline__'
+  ORDER BY ${EVENT_ORDER_DESC} LIMIT 1 OFFSET ?
+`);
+
+/**
+ * 某设备 ts 及之后的第一次"打开"的时间；与 ts 同一时刻的只算 id 大于 afterId 的
+ * （跳过正在处理的那条打开本身；不需要跳过时传 -1）
+ */
+export const getFirstOpenFrom = db.prepare(`
+  SELECT started_at FROM activities
+  WHERE device_id = ?1 AND app_id != '__offline__'
+    AND (started_at > ?2 OR (started_at = ?2 AND id > ?3))
+  ORDER BY ${EVENT_ORDER_ASC} LIMIT 1
+`);
+
+/** 某设备 [from, to) 内的全部事件（按事件顺序） */
+export const getEventsInRange = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at >= ? AND started_at < ?
+  ORDER BY ${EVENT_ORDER_ASC}
+`);
+
+/** 某设备 from 及之后的全部事件（按事件顺序） */
+export const getEventsFrom = db.prepare(`
+  SELECT * FROM activities WHERE device_id = ? AND started_at >= ?
+  ORDER BY ${EVENT_ORDER_ASC}
 `);
 
 /** 同一时刻、同一应用、同类（打开 / 关闭）的事件是否已存在——用于重试幂等 */
@@ -263,12 +290,6 @@ export const getTimelineByRangeAndDevice = db.prepare(`
   SELECT * FROM activities
   WHERE device_id = ? AND started_at >= ? AND started_at < ?
   ORDER BY ${EVENT_ORDER_ASC}
-`);
-
-// 时间线跨日：某设备在日界线之后的前 N 条事件（之前的用 getEventsBefore）
-export const getActivitiesFrom = db.prepare(`
-  SELECT * FROM activities WHERE device_id = ? AND started_at >= ?
-  ORDER BY ${EVENT_ORDER_ASC} LIMIT ?
 `);
 
 // 参数：iOS 超时分钟数。iOS 只有事件触发上报、没有心跳，不能用 1 分钟超时。

@@ -9,22 +9,18 @@ import {
   upsertDeviceState,
   hmacTitle,
   getDeviceState,
-  getEventsBefore,
   findSameEvent,
   setDeviceOffline,
-  getActivitiesFrom,
   db,
 } from "../db";
 import { IOS_MAX_SESSION_MS, OFFLINE_MARKER_APP_ID, UNCONDITIONAL_CLOSE_KEY } from "../services/ios";
-import { SessionTracker } from "../services/sessions";
+import { SessionTracker, loadReplayAfter, loadReplayBefore } from "../services/sessions";
 import type { ActivityRecord, DeviceState } from "../types";
 import { invalidBody, isJsonObject } from "../services/body";
 
 const MAX_TITLE_LENGTH = 256;
 // 与自定义映射的 key 上限一致；进程名 / 包名 / bundle id 远小于此
 const MAX_APP_ID_LENGTH = 160;
-// 关闭事件确定归属时回看的事件条数（规则最多涉及最近两次打开和其间的标记）
-const SESSION_LOOKBACK = 20;
 
 export async function handleReport(req: Request): Promise<Response> {
   // Auth
@@ -192,9 +188,7 @@ export async function handleReport(req: Request): Promise<Response> {
 
     // 它关的是哪一次打开：把严格早于它的最近几条事件按时间顺序重放一遍，
     // 再看这条关闭落在哪次打开上（与时间线同一套规则，见 services/sessions.ts）
-    const before = (
-      getEventsBefore.all(device.device_id, startedAt, SESSION_LOOKBACK) as ActivityRecord[]
-    ).reverse();
+    const before = loadReplayBefore(device.device_id, startedAt);
     const tracker = new SessionTracker();
     tracker.feed(before);
     const target = tracker.findTarget(device.device_id, matchKey, eventMs);
@@ -337,8 +331,8 @@ export async function handleReport(req: Request): Promise<Response> {
         );
         const ownId = Number(inserted.lastInsertRowid);
         const events = [
-          ...(getEventsBefore.all(device.device_id, startedAt, SESSION_LOOKBACK) as ActivityRecord[]).reverse(),
-          ...(getActivitiesFrom.all(device.device_id, startedAt, SESSION_LOOKBACK) as ActivityRecord[]),
+          ...loadReplayBefore(device.device_id, startedAt),
+          ...loadReplayAfter(device.device_id, startedAt, ownId),
         ];
         const sessions = new SessionTracker().feed(events);
         for (const [event, session] of sessions) {

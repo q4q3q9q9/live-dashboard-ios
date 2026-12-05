@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al", "am", "an"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -788,6 +788,38 @@ describe("事件顺序与重试", () => {
     expect(JSON.stringify(before)).not.toContain("closed_all_at");
     expect(rep.closed).toBe(true);
     expect(after.devices.find((d: any) => d.device_id === "dev-u").is_online).toBe(0);
+  });
+
+  test("升级前的打开记录（无 match_key）：别的 App 的关闭不会挡住它真正的关闭", async () => {
+    // 模拟旧版本写入：打开记录和设备状态都没有 match_key
+    const openAt = iso(4 * 60_000);
+    insertRaw("am", "Books", openAt);
+    dbmod.db.run(
+      `INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title,
+        display_title, last_seen_at, extra, is_online, opened_at)
+       VALUES ('dev-am', 'Dev am', 'ios', 'Books', 'Books', '', '', ?, '{}', 1, ?)`,
+      [openAt, openAt]
+    );
+    const mail = await report("am", { app_id: "Mail", offline: true, timestamp: iso(4 * 60_000 - 1_000) });
+    expect(mail.json.ignored).toBe(true);
+    const books = await report("am", { app_id: "Books", offline: true, timestamp: iso(60_000) });
+    expect(books.json.offline).toBe(true);
+    expect((await deviceState("am"))!.is_online).toBe(0);
+    const segs = await timeline("am");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([["Books", 3, false]]);
+  });
+
+  test("迟到的打开与它的关闭之间夹着很多对应不上的关闭：状态与时间线一致", async () => {
+    // Books 2 分钟前打开、1 分钟前关闭；关闭先到，其间还有 25 条对应不上的 Mail 关闭
+    expect((await report("an", { app_id: "Books", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    for (let i = 0; i < 25; i++) {
+      await report("an", { app_id: "Mail", offline: true, timestamp: iso(90_000 - i * 1_000) });
+    }
+    const open = await report("an", { app_id: "Books", timestamp: iso(2 * 60_000) });
+    expect(open.json.closed).toBe(true);
+    expect((await deviceState("an"))!.is_online).toBe(0);
+    const segs = await timeline("an");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([["Books", 1, false]]);
   });
 
   test("长会话的关闭比下一次打开晚一秒：A 结算到 B 打开的时刻，不按超时封顶", async () => {

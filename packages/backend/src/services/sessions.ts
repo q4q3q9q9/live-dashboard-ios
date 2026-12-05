@@ -15,9 +15,18 @@
 //   - "关闭 *"（无条件离线：锁屏 / 睡眠专注模式）：关闭最近的打开（若尚未关闭）。
 //     iOS 会话打开已超过 IOS_IDLE_MINUTES 时不关闭——那次会话已按超时结束，不能被
 //     一条很晚的 * 延长到 * 的时刻（设备已离线时收到的 * 同样只作为截止依据）。
-//   - 缺少 match_key 的旧数据：按旧行为，视为与最近的打开匹配。
+//   - 缺少 match_key 的旧记录（升级前写入）：用它存下的 app_id 算出同样的应用身份再核对；
+//     只有 app_id 已被匿名成 private（原始 ID 已抹掉）时才无法核对，按旧行为视为匹配。
 
 import type { ActivityRecord } from "../types";
+import {
+  getEventsFrom,
+  getEventsInRange,
+  getFirstOpenFrom,
+  getNthOpenBefore,
+  hmacTitle,
+} from "../db";
+import { SECRET_APP_ID } from "./app-mapper";
 import { IOS_IDLE_MS, IOS_SWITCH_JITTER_MS, UNCONDITIONAL_CLOSE_KEY, isOfflineMarker } from "./ios";
 
 export interface OpenSession {
@@ -26,10 +35,21 @@ export interface OpenSession {
   closedAtMs: number | null;
 }
 
+/**
+ * 打开记录的应用身份。新记录直接存了 match_key；旧记录用 app_id 按写入时同样的
+ * 方式算（report.ts：hmacTitle("app:" + 原始 app_id 小写)）。返回 null 表示无法确定。
+ */
+function openKey(open: ActivityRecord): string | null {
+  if (open.match_key) return open.match_key;
+  if (!open.app_id || open.app_id === SECRET_APP_ID) return null;
+  return hmacTitle(`app:${open.app_id.toLowerCase()}`);
+}
+
 function keyMatches(open: ActivityRecord, key: string): boolean {
   if (key === UNCONDITIONAL_CLOSE_KEY) return true;
-  if (!key || !open.match_key) return true;
-  return open.match_key === key;
+  const own = openKey(open);
+  if (!key || own === null) return true;
+  return own === key;
 }
 
 const toMs = (iso: string) => new Date(iso).getTime();
@@ -73,7 +93,7 @@ export class SessionTracker {
     if (
       prev &&
       prev.closedAtMs === null &&
-      last.event.match_key &&
+      openKey(last.event) !== null &&
       !keyMatches(last.event, key) &&
       keyMatches(prev.event, key) &&
       atMs - toMs(last.event.started_at) <= IOS_SWITCH_JITTER_MS
@@ -95,4 +115,29 @@ export class SessionTracker {
     }
     return sessions;
   }
+}
+
+// ── 重放窗口：按会话边界读取，不按条数 ──
+//
+// 规则最多涉及最近两次打开（规则 2 回看一次），再多留一次作余量：往前读到倒数
+// 第 3 次打开为止，其间的关闭标记全部读入——无论夹了多少条对应不上的标记，
+// 这几次打开是否已被关闭都能确定。
+
+/** 某设备严格早于 ts 的、足以确定会话状态的全部事件（按事件顺序） */
+export function loadReplayBefore(deviceId: string, ts: string): ActivityRecord[] {
+  const third = getNthOpenBefore.get(deviceId, ts, 2) as { started_at: string } | null;
+  return getEventsInRange.all(deviceId, third?.started_at ?? "", ts) as ActivityRecord[];
+}
+
+/**
+ * 某设备 ts 及之后、足以确定 ts 时（或之前）那次会话如何结束的全部事件：直到下一次打开
+ * （skipOpenId：正在处理的、就在 ts 的那条打开本身不算"下一次"）
+ * 再加切换容差（规则 2 的错位关闭可能晚于下一次打开）。之后再无打开时读到底——
+ * 只剩关闭标记，数量受时间范围限制。
+ */
+export function loadReplayAfter(deviceId: string, ts: string, skipOpenId = -1): ActivityRecord[] {
+  const next = getFirstOpenFrom.get(deviceId, ts, skipOpenId) as { started_at: string } | null;
+  if (!next) return getEventsFrom.all(deviceId, ts) as ActivityRecord[];
+  const until = new Date(toMs(next.started_at) + IOS_SWITCH_JITTER_MS + 1).toISOString();
+  return getEventsInRange.all(deviceId, ts, until) as ActivityRecord[];
 }

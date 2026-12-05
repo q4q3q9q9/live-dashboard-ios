@@ -1,6 +1,4 @@
 import {
-  getActivitiesFrom,
-  getEventsBefore,
   getTimelineByRange,
   getTimelineByRangeAndDevice,
 } from "../db";
@@ -14,13 +12,7 @@ import {
   IOS_MIN_SEGMENT_MS,
   isOfflineMarker,
 } from "../services/ios";
-import { SessionTracker } from "../services/sessions";
-
-// 跨日补读的事件条数。前一天：要能确定日界线时的会话归属——规则最多涉及最近
-// 两次打开和其间的关闭标记，切换 App 时错位的标记也可能排在最后。后一天：要能
-// 找到当天最后一段的结束（下一次打开或它的关闭）。
-const CROSS_DAY_BEFORE = 10;
-const CROSS_DAY_AFTER = 5;
+import { SessionTracker, loadReplayAfter, loadReplayBefore } from "../services/sessions";
 
 export function handleTimeline(url: URL): Response {
   const date = url.searchParams.get("date");
@@ -63,12 +55,13 @@ export function handleTimeline(url: URL): Response {
   // 日界线两侧各几条相邻事件，先按完整会话算段，最后再按当天范围裁剪。
   // （iOS 一段可长达 IOS_IDLE_MINUTES，23:55 打开、00:05 关闭应两天各记 5 分钟；
   // 有心跳的平台跨日段本就很短，裁剪后同样更准确。）
-  // 只补读一条不够：23:59:58 开 B、23:59:59 是 A 的错位关闭标记时，前一天的
-  // 最后一条是那条标记，看不到 B 的打开，次日时间线会漏掉仍在使用的 B。
+  // 补读按会话边界取，不按条数（与上报接口同一套，见 services/sessions.ts）：
+  // 23:59:58 开 B、23:59:59 是 A 的错位关闭标记时，只补读一条会看不到 B 的打开；
+  // 日界线附近夹着很多对应不上的标记时，固定条数同样会漏掉真正的边界。
   const deviceIds = deviceId ? [deviceId] : getConfiguredDeviceIds();
   for (const id of deviceIds) {
-    activities.push(...(getEventsBefore.all(id, dayRange.start, CROSS_DAY_BEFORE) as ActivityRecord[]));
-    activities.push(...(getActivitiesFrom.all(id, dayRange.end, CROSS_DAY_AFTER) as ActivityRecord[]));
+    activities.push(...loadReplayBefore(id, dayRange.start));
+    activities.push(...loadReplayAfter(id, dayRange.end));
   }
   // 与数据库查询同一套顺序（见 db.ts EVENT_ORDER_ASC）：started_at → 同一时刻
   // 关闭先于打开 → 写入顺序。ISO 字符串（统一 toISOString 生成）按字典序即时间序。
