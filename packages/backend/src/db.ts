@@ -106,6 +106,12 @@ if (!columnExists("device_states", "closed_at")) {
   db.run("ALTER TABLE device_states ADD COLUMN closed_at TEXT DEFAULT ''");
 }
 
+// device_states.closed_all_at — 最近一次无条件离线（锁屏 / 睡眠专注模式，app_id 为 *）
+// 的事件时间。它对整台设备生效：早于它的任何"打开"都只补进历史，不能让设备重新上线。
+if (!columnExists("device_states", "closed_all_at")) {
+  db.run("ALTER TABLE device_states ADD COLUMN closed_all_at TEXT DEFAULT ''");
+}
+
 // activities.match_key — 仅服务端使用的应用身份（同 device_states.match_key）。
 // 迟到的关闭事件要找回"它关的是哪一次打开"，私密应用对外都是 private，只能靠它。
 if (!columnExists("activities", "match_key")) {
@@ -192,10 +198,10 @@ export const insertIosEvent = db.prepare(`
 export const EVENT_ORDER_ASC = "started_at ASC, (app_id = '__offline__') DESC, id ASC";
 export const EVENT_ORDER_DESC = "started_at DESC, (app_id = '__offline__') ASC, id DESC";
 
-/** 某设备严格早于 ts 的最近一条事件（关闭事件找它对应的打开） */
-export const getEventBefore = db.prepare(`
+/** 某设备严格早于 ts 的最近 N 条事件（按时间倒序）。关闭事件、跨日时间线都要回看几条才能确定会话归属 */
+export const getEventsBefore = db.prepare(`
   SELECT * FROM activities WHERE device_id = ? AND started_at < ?
-  ORDER BY ${EVENT_ORDER_DESC} LIMIT 1
+  ORDER BY ${EVENT_ORDER_DESC} LIMIT ?
 `);
 
 /** 同一时刻、同一应用、同类（打开 / 关闭）的事件是否已存在——用于重试幂等 */
@@ -207,6 +213,10 @@ export const findSameEvent = db.prepare(`
 
 export const setDeviceClosedAt = db.prepare(`
   UPDATE device_states SET closed_at = ? WHERE device_id = ?
+`);
+
+export const setDeviceClosedAllAt = db.prepare(`
+  UPDATE device_states SET closed_all_at = ? WHERE device_id = ?
 `);
 
 export const upsertDeviceState = db.prepare(`
@@ -246,18 +256,13 @@ export const getTimelineByRangeAndDevice = db.prepare(`
   ORDER BY ${EVENT_ORDER_ASC}
 `);
 
-// 参数：iOS 超时分钟数。iOS 只有事件触发上报、没有心跳，不能用 1 分钟超时。
-// 时间线跨日：某设备在日界线之前的最后一条 / 之后的第一条事件
-export const getActivityBefore = db.prepare(`
-  SELECT * FROM activities WHERE device_id = ? AND started_at < ?
-  ORDER BY ${EVENT_ORDER_DESC} LIMIT 1
-`);
-
-export const getActivityFrom = db.prepare(`
+// 时间线跨日：某设备在日界线之后的前 N 条事件（之前的用 getEventsBefore）
+export const getActivitiesFrom = db.prepare(`
   SELECT * FROM activities WHERE device_id = ? AND started_at >= ?
-  ORDER BY ${EVENT_ORDER_ASC} LIMIT 1
+  ORDER BY ${EVENT_ORDER_ASC} LIMIT ?
 `);
 
+// 参数：iOS 超时分钟数。iOS 只有事件触发上报、没有心跳，不能用 1 分钟超时。
 export const markOfflineDevices = db.prepare(`
   UPDATE device_states SET is_online = 0
   WHERE is_online = 1

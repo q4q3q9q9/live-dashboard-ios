@@ -51,6 +51,7 @@ export interface DeviceState {
   match_key?: string; // server-only, never exposed
   opened_at?: string; // server-only, never exposed
   closed_at?: string; // server-only, never exposed
+  closed_all_at?: string; // server-only, never exposed
 }
 
 export interface TimelineSegment {

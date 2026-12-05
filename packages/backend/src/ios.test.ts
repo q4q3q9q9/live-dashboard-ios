@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -24,6 +24,7 @@ DEVICES.forEach((d, i) => {
   process.env[`DEVICE_TOKEN_${i + 1}`] = `tok-${d}:dev-${d}:Dev ${d}:ios`;
 });
 process.env[`DEVICE_TOKEN_${DEVICES.length + 1}`] = "tok-win:dev-win:PC:windows";
+process.env[`DEVICE_TOKEN_${DEVICES.length + 2}`] = "tok-win2:dev-win2:PC2:windows";
 
 let handleReport: (req: Request) => Promise<Response>;
 let handleCurrent: (ip: string) => Response;
@@ -101,6 +102,14 @@ function insertRaw(device: string, appId: string, startedAt: string) {
   dbmod.insertActivity.run(
     `dev-${device}`, `Dev ${device}`, "ios", appId, appId, "", "",
     `raw:${crypto.randomUUID()}`, 0, startedAt
+  );
+}
+
+/** 直接写入一条带 match_key 的 iOS 事件（打开，或 appId 为 __offline__ 的关闭标记） */
+function insertEvent(device: string, appId: string, startedAt: string, keyApp: string = appId) {
+  dbmod.insertIosEvent.run(
+    `dev-${device}`, `Dev ${device}`, "ios", appId, appId === "__offline__" ? "" : appId, "",
+    `raw:${crypto.randomUUID()}`, 0, startedAt, dbmod.hmacTitle(`app:${keyApp.toLowerCase()}`)
   );
 }
 
@@ -500,18 +509,27 @@ describe("私密应用：历史数据与真实 bundle id", () => {
     expect(left.n).toBe(0);
   });
 
-  test("启动清理遇到唯一索引冲突时不报错，且不留原始 ID", async () => {
+  test("启动清理遇到唯一索引冲突：不报错、不删记录，私密时长不算给别的 App", async () => {
+    // 同一 10 秒窗口：私密应用 → Maps → Bitwarden（旧数据，原始 ID），一分钟后切到 Mail
+    const base = Date.now() - min(5);
+    const at = (ms: number) => new Date(base + ms).toISOString();
     const ins = `INSERT INTO activities (device_id, device_name, platform, app_id, app_name,
       window_title, display_title, title_hash, time_bucket, started_at)
-      VALUES ('dev-scrub', 'S', 'android', ?, ?, '', '', 'same-hash', 42, ?)`;
-    dbmod.db.run(ins, ["private", "私密应用", iso(min(3))]);
-    dbmod.db.run(ins, ["com.x8bit.bitwarden", "Bitwarden", iso(min(3))]);
+      VALUES ('dev-win2', 'PC2', 'windows', ?, ?, '', '', ?, 42, ?)`;
+    dbmod.db.run(ins, ["private", "私密应用", "same-hash", at(0)]);
+    dbmod.db.run(ins, ["Maps", "Maps", "maps-hash", at(2_000)]);
+    dbmod.db.run(ins, ["com.x8bit.bitwarden", "Bitwarden", "same-hash", at(5_000)]);
+    dbmod.db.run(ins, ["Mail", "Mail", "mail-hash", at(65_000)]);
     const { scrubPrivateAppIds } = await import("./services/scrub-private");
     expect(() => scrubPrivateAppIds()).not.toThrow();
     const rows = dbmod.db
-      .query("SELECT app_id FROM activities WHERE device_id = 'dev-scrub'")
+      .query("SELECT app_id FROM activities WHERE device_id = 'dev-win2' ORDER BY started_at")
       .all() as { app_id: string }[];
-    expect(rows.map((r) => r.app_id)).toEqual(["private"]);
+    expect(rows.map((r) => r.app_id)).toEqual(["private", "Maps", "private", "Mail"]);
+    const segs = await timeline("win2");
+    const minutes = (id: string) =>
+      segs.filter((x) => x.app_id === id).reduce((n, x) => n + x.duration_minutes, 0);
+    expect([minutes("private"), minutes("Maps")]).toEqual([1, 0]);
   });
 
   test("App Store 核实过的真实 bundle id 全部匿名", async () => {
@@ -587,6 +605,55 @@ describe("事件顺序与重试", () => {
         ["微信", 2, false],
         ["哔哩哔哩", 2, true],
       ]);
+      // 之后正常关闭 B：不能被 A 的错位标记挡住
+      const closeB = await report(dev, { app_id: "哔哩哔哩", offline: true, timestamp: iso(60_000) });
+      expect(closeB.json.offline).toBe(true);
+      expect((await deviceState(dev))!.is_online).toBe(0);
+      const after = await timeline(dev);
+      expect(after.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([
+        ["微信", 2, false],
+        ["哔哩哔哩", 1, false],
+      ]);
     }
+  });
+
+  test("无条件离线（*）之后迟到的别的 App 的打开只补历史，不让设备重新上线", async () => {
+    await report("ad", { app_id: "微信", timestamp: iso(4 * 60_000) });
+    expect((await report("ad", { app_id: "*", offline: true, timestamp: iso(2 * 60_000) })).json.offline).toBe(true);
+    const late = await report("ad", { app_id: "哔哩哔哩", timestamp: iso(3 * 60_000) });
+    expect(late.json.stale).toBe(true);
+    const state = await deviceState("ad");
+    expect([state!.app_id, state!.is_online]).toEqual(["微信", 0]);
+    // 历史照常补齐：微信 4→3 分钟前，B站 3→2 分钟前（被 * 结束）
+    const segs = await timeline("ad");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["微信", 1], ["哔哩哔哩", 1]]);
+  });
+
+  test("午夜前切换 App、A 的错位关闭标记落在最后：次日时间线仍有 B", async () => {
+    // UTC+8 本地 2026-01-11 23:50 开微信，23:59:58 开B站，23:59:59 微信的关闭（错位）
+    insertEvent("ae", "微信", "2026-01-11T15:50:00.000Z");
+    insertEvent("ae", "哔哩哔哩", "2026-01-11T15:59:58.000Z");
+    insertEvent("ae", "__offline__", "2026-01-11T15:59:59.000Z", "微信");
+    const day1 = await timeline("ae", "2026-01-11", -480);
+    const day2 = await timeline("ae", "2026-01-12", -480);
+    expect(day1[0]!.app_id).toBe("微信");
+    expect(day1[0]!.duration_minutes).toBe(10);
+    // B 没有关闭：按超时（测试中 IDLE=30）结算，次日部分约 30 分钟
+    expect(day2.map((s) => [s.app_id, s.duration_minutes])).toEqual([["哔哩哔哩", 30]]);
+  });
+
+  test("长会话的关闭比下一次打开晚一秒：A 结算到 B 打开的时刻，不按超时封顶", async () => {
+    await report("af", { app_id: "Maps", timestamp: iso(0) });
+    ageSession("af", 90); // Maps 已经开了 90 分钟（设备也因超时离线）
+    const close = await report("af", { app_id: "Maps", offline: true, timestamp: iso(1_000) });
+    expect(close.json.closed).toBe(true);
+    await report("af", { app_id: "Safari", timestamp: iso(2_000) });
+    const state = await deviceState("af");
+    expect([state!.app_id, state!.is_online]).toEqual(["Safari", 1]);
+    const segs = await timeline("af");
+    const maps = segs.find((s) => s.app_id === "Maps")!;
+    const safari = segs.find((s) => s.app_id === "Safari")!;
+    expect(maps.duration_minutes).toBe(90);
+    expect(maps.ended_at).toBe(safari.started_at);
   });
 });

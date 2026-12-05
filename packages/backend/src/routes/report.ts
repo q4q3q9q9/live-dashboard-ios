@@ -9,19 +9,23 @@ import {
   upsertDeviceState,
   hmacTitle,
   getDeviceState,
-  getEventBefore,
+  getEventsBefore,
   findSameEvent,
   setDeviceOffline,
   setDeviceClosedAt,
+  setDeviceClosedAllAt,
   db,
 } from "../db";
-import { IOS_MAX_SESSION_MS, OFFLINE_MARKER_APP_ID, isOfflineMarker } from "../services/ios";
+import { IOS_MAX_SESSION_MS, OFFLINE_MARKER_APP_ID, UNCONDITIONAL_CLOSE_KEY } from "../services/ios";
+import { SessionTracker } from "../services/sessions";
 import type { ActivityRecord, DeviceState } from "../types";
 import { invalidBody, isJsonObject } from "../services/body";
 
 const MAX_TITLE_LENGTH = 256;
 // 与自定义映射的 key 上限一致；进程名 / 包名 / bundle id 远小于此
 const MAX_APP_ID_LENGTH = 160;
+// 关闭事件确定归属时回看的事件条数（规则最多涉及最近两次打开和其间的标记）
+const SESSION_LOOKBACK = 20;
 
 export async function handleReport(req: Request): Promise<Response> {
   // Auth
@@ -115,21 +119,24 @@ export async function handleReport(req: Request): Promise<Response> {
   //
   // 事件时间：快捷指令带的 timestamp（ISO 8601，±5 分钟内）优先，否则服务器收到时间。
   // 1. 确定顺序：started_at → 同一时刻"关闭"先于"打开" → 写入顺序（db.ts EVENT_ORDER_*）。
-  // 2. 关闭事件关的是"它之前最近的那一次打开"：找到它、且是同一个应用，就在历史里
+  // 2. 关闭事件关的是哪一次打开，由 services/sessions.ts 的 SessionTracker 决定——
+  //    时间线用的是同一套规则，两边对同一串事件的理解必须一致。找到了就在历史里
   //    给那次会话封口；只有那次会话正是设备当前会话时，才改设备状态。
   //    → 迟到的关闭（下一个 App 已经打开）也能把上一段的真实时长补回来。
-  // 3. 设备记录最近一次打开 / 关闭的事件时间（opened_at / closed_at）。早于当前会话
-  //    打开时间的"打开"属于已结束的会话：只补进历史，不改状态。
+  // 3. 设备记录最近一次打开 / 关闭的事件时间（opened_at / closed_at / closed_all_at）。
+  //    早于当前会话打开时间的"打开"属于已结束的会话：只补进历史，不改状态。
   //    早于最近一次关闭的"打开"，只有和被关闭的是同一个 App 时才算旧事件（关闭后
   //    重试旧的打开请求，不能让关掉的 App 复活）。换成别的 App 时不能这么判：切换
   //    App 时两条自动化几乎同时触发，"关 A"的时间戳可能比"开 B"晚一秒且先送达，
   //    那样 B 会被当成旧事件，设备卡在离线、B 的时长整段丢失。
+  //    无条件离线（*，锁屏 / 睡眠专注模式）对整台设备生效：早于它的任何"打开"都是旧事件。
   // 4. 同一时刻、同一应用、同类的事件已存在 → 重试，幂等返回。
   const eventMs = new Date(startedAt).getTime();
   const state = getDeviceState.get(device.device_id) as DeviceState | null;
   const toMs = (iso?: string) => (iso ? new Date(iso).getTime() : NaN);
   const openedMs = toMs(state?.opened_at);
   const closedMs = toMs(state?.closed_at);
+  const closedAllMs = toMs(state?.closed_all_at);
 
   /** 某条历史事件 / 设备状态是否就是这个应用（match_key 优先；旧数据退回比较 app_id） */
   const sameApp = (rec: { match_key?: string; app_id: string } | null | undefined): boolean => {
@@ -140,7 +147,8 @@ export async function handleReport(req: Request): Promise<Response> {
 
   const isStaleOpen =
     (Number.isFinite(openedMs) && eventMs < openedMs) ||
-    (Number.isFinite(closedMs) && eventMs < closedMs && sameApp(state));
+    (Number.isFinite(closedMs) && eventMs < closedMs && sameApp(state)) ||
+    (Number.isFinite(closedAllMs) && eventMs < closedAllMs);
 
   const insertMarker = (key: string) =>
     insertIosEvent.run(
@@ -160,15 +168,16 @@ export async function handleReport(req: Request): Promise<Response> {
     const now = new Date().toISOString();
 
     // 无条件离线（锁屏 / 睡眠专注模式）：只作用于设备当前、仍在线的会话
-    if (appId === "*") {
+    if (appId === UNCONDITIONAL_CLOSE_KEY) {
       if (!state || !state.is_online || (Number.isFinite(openedMs) && eventMs < openedMs)) {
         return Response.json({ ok: true, ignored: true });
       }
       try {
         db.transaction(() => {
-          insertMarker("*");
+          insertMarker(UNCONDITIONAL_CLOSE_KEY);
           setDeviceOffline.run(now, device.device_id);
           setDeviceClosedAt.run(startedAt, device.device_id);
+          setDeviceClosedAllAt.run(startedAt, device.device_id);
         })();
       } catch (e: any) {
         console.error("[report] Offline update error:", e.message);
@@ -182,9 +191,17 @@ export async function handleReport(req: Request): Promise<Response> {
       return Response.json({ ok: true, duplicate: true });
     }
 
-    // 它关的是哪一次打开：严格早于它的最近一条事件，必须是同一应用的"打开"
-    const opener = getEventBefore.get(device.device_id, startedAt) as ActivityRecord | null;
-    if (!opener || isOfflineMarker(opener.app_id) || !sameApp(opener)) {
+    // 它关的是哪一次打开：把严格早于它的最近几条事件按时间顺序重放一遍，
+    // 再看这条关闭落在哪次打开上（与时间线同一套规则，见 services/sessions.ts）
+    const before = (
+      getEventsBefore.all(device.device_id, startedAt, SESSION_LOOKBACK) as ActivityRecord[]
+    ).reverse();
+    const tracker = new SessionTracker();
+    tracker.feed(before);
+    const target = tracker.findTarget(device.device_id, matchKey, eventMs);
+    const opener = target?.event;
+    // 缺少 match_key 的旧数据：规则里按"匹配"处理，这里再按 app_id 核对一次
+    if (!opener || (!opener.match_key && !sameApp(opener))) {
       return Response.json({ ok: true, ignored: true });
     }
     const openerMs = new Date(opener.started_at).getTime();
