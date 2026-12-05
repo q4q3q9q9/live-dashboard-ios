@@ -13,10 +13,12 @@
 //          晚一两秒：A 的关闭仍然有效，A 结算到 B 打开的时刻；
 //       3. 都不满足 → 孤立标记，不结束任何会话。
 //   - "关闭 *"（无条件离线：锁屏 / 睡眠专注模式）：关闭最近的打开（若尚未关闭）。
+//     iOS 会话打开已超过 IOS_IDLE_MINUTES 时不关闭——那次会话已按超时结束，不能被
+//     一条很晚的 * 延长到 * 的时刻（设备已离线时收到的 * 同样只作为截止依据）。
 //   - 缺少 match_key 的旧数据：按旧行为，视为与最近的打开匹配。
 
 import type { ActivityRecord } from "../types";
-import { IOS_SWITCH_JITTER_MS, UNCONDITIONAL_CLOSE_KEY, isOfflineMarker } from "./ios";
+import { IOS_IDLE_MS, IOS_SWITCH_JITTER_MS, UNCONDITIONAL_CLOSE_KEY, isOfflineMarker } from "./ios";
 
 export interface OpenSession {
   event: ActivityRecord;
@@ -58,7 +60,13 @@ export class SessionTracker {
     const list = this.recent.get(deviceId);
     const last = list?.[list.length - 1];
     if (!last) return null;
-    if (last.closedAtMs === null && keyMatches(last.event, key)) return last;
+    if (last.closedAtMs === null && keyMatches(last.event, key)) {
+      const timedOut =
+        key === UNCONDITIONAL_CLOSE_KEY &&
+        last.event.platform === "ios" &&
+        atMs - toMs(last.event.started_at) > IOS_IDLE_MS;
+      return timedOut ? null : last;
+    }
     if (key === UNCONDITIONAL_CLOSE_KEY || !key) return null;
 
     const prev = list!.length > 1 ? list![0]! : null;

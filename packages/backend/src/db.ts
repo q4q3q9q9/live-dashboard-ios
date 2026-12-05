@@ -100,16 +100,10 @@ if (!columnExists("device_states", "opened_at")) {
   db.run("ALTER TABLE device_states ADD COLUMN opened_at TEXT DEFAULT ''");
 }
 
-// device_states.closed_at — 最近一次被接受的"关闭"事件时间。早于它的"打开"
-// 属于已经关掉的会话（例如快捷指令重试一条旧的打开请求），不能让设备重新上线。
+// device_states.closed_at — 已停用（保留列以兼容已有数据库）。"打开"是否已被更晚的
+// 关闭结束，现在由 report.ts 按事件重放判断（services/sessions.ts），不再看这一列。
 if (!columnExists("device_states", "closed_at")) {
   db.run("ALTER TABLE device_states ADD COLUMN closed_at TEXT DEFAULT ''");
-}
-
-// device_states.closed_all_at — 最近一次无条件离线（锁屏 / 睡眠专注模式，app_id 为 *）
-// 的事件时间。它对整台设备生效：早于它的任何"打开"都只补进历史，不能让设备重新上线。
-if (!columnExists("device_states", "closed_all_at")) {
-  db.run("ALTER TABLE device_states ADD COLUMN closed_all_at TEXT DEFAULT ''");
 }
 
 // activities.match_key — 仅服务端使用的应用身份（同 device_states.match_key）。
@@ -209,16 +203,6 @@ export const findSameEvent = db.prepare(`
   SELECT id FROM activities
   WHERE device_id = ? AND started_at = ? AND match_key = ? AND (app_id = '__offline__') = ?
   LIMIT 1
-`);
-
-export const setDeviceClosedAt = db.prepare(`
-  UPDATE device_states SET closed_at = ? WHERE device_id = ?
-`);
-
-// 只会往后推：迟到的旧 * 不能把更晚的无条件离线时间改小（ISO 字符串按字典序即时间序）
-export const setDeviceClosedAllAt = db.prepare(`
-  UPDATE device_states SET closed_all_at = ?1
-  WHERE device_id = ?2 AND (closed_all_at IS NULL OR closed_all_at = '' OR closed_all_at < ?1)
 `);
 
 export const upsertDeviceState = db.prepare(`

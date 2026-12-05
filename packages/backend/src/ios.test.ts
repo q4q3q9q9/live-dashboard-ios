@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -626,13 +626,13 @@ describe("事件顺序与重试", () => {
     }
   });
 
-  test("无条件离线（*）之后迟到的别的 App 的打开只补历史，不让设备重新上线", async () => {
+  test("无条件离线（*）之后迟到的别的 App 的打开：记为最新会话但立即离线，不重新上线", async () => {
     await report("ad", { app_id: "微信", timestamp: iso(4 * 60_000) });
     expect((await report("ad", { app_id: "*", offline: true, timestamp: iso(2 * 60_000) })).json.offline).toBe(true);
     const late = await report("ad", { app_id: "哔哩哔哩", timestamp: iso(3 * 60_000) });
-    expect(late.json.stale).toBe(true);
+    expect(late.json.closed).toBe(true);
     const state = await deviceState("ad");
-    expect([state!.app_id, state!.is_online]).toEqual(["微信", 0]);
+    expect([state!.app_id, state!.is_online]).toEqual(["哔哩哔哩", 0]);
     // 历史照常补齐：微信 4→3 分钟前，B站 3→2 分钟前（被 * 结束）
     const segs = await timeline("ad");
     expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["微信", 1], ["哔哩哔哩", 1]]);
@@ -681,14 +681,43 @@ describe("事件顺序与重试", () => {
     }
   });
 
-  test("设备已离线时的无条件离线（*）也要记下，拦住之后迟到的旧打开", async () => {
+  test("设备已离线时的无条件离线（*）也要记下：迟到的打开不上线，时间线在 * 处截止", async () => {
     await report("ai", { app_id: "微信", timestamp: iso(4 * 60_000) });
     await report("ai", { app_id: "微信", offline: true, timestamp: iso(3 * 60_000) });
     expect((await report("ai", { app_id: "*", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
     const late = await report("ai", { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
-    expect(late.json.stale).toBe(true);
-    const state = await deviceState("ai");
-    expect([state!.app_id, state!.is_online]).toEqual(["微信", 0]);
+    expect(late.json.closed).toBe(true);
+    expect((await deviceState("ai"))!.is_online).toBe(0);
+    const segs = await timeline("ai");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([
+      ["微信", 1, false],
+      ["哔哩哔哩", 1, false], // 不是按超时记 30 分钟
+    ]);
+  });
+
+  test("新设备的第一条请求就是 *：之后补到的更早的打开不上线", async () => {
+    expect((await report("aj", { app_id: "*", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    const late = await report("aj", { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
+    expect(late.json.closed).toBe(true);
+    expect((await deviceState("aj"))!.is_online).toBe(0);
+    const segs = await timeline("aj");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["哔哩哔哩", 1]]);
+  });
+
+  test("关闭先于它自己的打开送达：打开补到后不显示在线，按真实时长计入", async () => {
+    await report("ak", { app_id: "微信", timestamp: iso(4 * 60_000) });
+    await report("ak", { app_id: "微信", offline: true, timestamp: iso(3 * 60_000) });
+    // B 在 2 分钟前打开、1 分钟前关闭，关闭先到
+    expect((await report("ak", { app_id: "哔哩哔哩", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    const open = await report("ak", { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
+    expect(open.json.closed).toBe(true);
+    const state = await deviceState("ak");
+    expect([state!.app_id, state!.is_online]).toEqual(["哔哩哔哩", 0]);
+    const segs = await timeline("ak");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([
+      ["微信", 1, false],
+      ["哔哩哔哩", 1, false],
+    ]);
   });
 
   test("长会话的关闭比下一次打开晚一秒：A 结算到 B 打开的时刻，不按超时封顶", async () => {

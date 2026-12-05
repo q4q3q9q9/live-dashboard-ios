@@ -12,8 +12,7 @@ import {
   getEventsBefore,
   findSameEvent,
   setDeviceOffline,
-  setDeviceClosedAt,
-  setDeviceClosedAllAt,
+  getActivitiesFrom,
   db,
 } from "../db";
 import { IOS_MAX_SESSION_MS, OFFLINE_MARKER_APP_ID, UNCONDITIONAL_CLOSE_KEY } from "../services/ios";
@@ -123,20 +122,19 @@ export async function handleReport(req: Request): Promise<Response> {
   //    时间线用的是同一套规则，两边对同一串事件的理解必须一致。找到了就在历史里
   //    给那次会话封口；只有那次会话正是设备当前会话时，才改设备状态。
   //    → 迟到的关闭（下一个 App 已经打开）也能把上一段的真实时长补回来。
-  // 3. 设备记录最近一次打开 / 关闭的事件时间（opened_at / closed_at / closed_all_at）。
-  //    早于当前会话打开时间的"打开"属于已结束的会话：只补进历史，不改状态。
-  //    早于最近一次关闭的"打开"，只有和被关闭的是同一个 App 时才算旧事件（关闭后
-  //    重试旧的打开请求，不能让关掉的 App 复活）。换成别的 App 时不能这么判：切换
-  //    App 时两条自动化几乎同时触发，"关 A"的时间戳可能比"开 B"晚一秒且先送达，
-  //    那样 B 会被当成旧事件，设备卡在离线、B 的时长整段丢失。
-  //    无条件离线（*，锁屏 / 睡眠专注模式）对整台设备生效：早于它的任何"打开"都是旧事件。
+  // 3. 关闭事件（含 *）一律存下来，即使此刻对应不上任何打开：之后补到的、更早的
+  //    打开要靠它才知道自己已经结束了（关闭先于自己的打开送达、* 之后补到的打开、
+  //    新设备的第一条请求就是 *）。
+  //    一条"打开"如何影响设备当前状态：
+  //      - 早于当前会话的打开时间 → 只补进历史（stale）；
+  //      - 否则它就是最新的会话，覆盖当前状态；但若把它前后的事件按共用规则重放，
+  //        它已被某条更晚的关闭结束（关闭先送达、或之后有 *），设备随即置为离线
+  //        （closed）——不能显示在线。
   // 4. 同一时刻、同一应用、同类的事件已存在 → 重试，幂等返回。
   const eventMs = new Date(startedAt).getTime();
   const state = getDeviceState.get(device.device_id) as DeviceState | null;
   const toMs = (iso?: string) => (iso ? new Date(iso).getTime() : NaN);
   const openedMs = toMs(state?.opened_at);
-  const closedMs = toMs(state?.closed_at);
-  const closedAllMs = toMs(state?.closed_all_at);
 
   /** 某条历史事件 / 设备状态是否就是这个应用（match_key 优先；旧数据退回比较 app_id） */
   const sameApp = (rec: { match_key?: string; app_id: string } | null | undefined): boolean => {
@@ -144,11 +142,6 @@ export async function handleReport(req: Request): Promise<Response> {
     if (rec.match_key) return rec.match_key === matchKey;
     return effectiveAppId !== "private" && rec.app_id.toLowerCase() === effectiveAppId.toLowerCase();
   };
-
-  const isStaleOpen =
-    (Number.isFinite(openedMs) && eventMs < openedMs) ||
-    (Number.isFinite(closedMs) && eventMs < closedMs && sameApp(state)) ||
-    (Number.isFinite(closedAllMs) && eventMs < closedAllMs);
 
   const insertMarker = (key: string) =>
     insertIosEvent.run(
@@ -168,12 +161,12 @@ export async function handleReport(req: Request): Promise<Response> {
     const now = new Date().toISOString();
 
     // 无条件离线（锁屏 / 睡眠专注模式）
-    //   - 它的事件时间总是记下来（closed_all_at）：即使设备此刻已经离线（App 已关闭、
-    //     或已超时），之后补到的、早于它的"打开"也只能进历史，不能让设备重新上线。
-    //   - 只有设备当前、仍在线、且晚于当前会话打开时间的会话才被它结束（写离线标记、
-    //     改状态）。与当前会话的打开同一时刻时，按"同一时刻先关闭、再打开"的约定，
-    //     它关的是上一个会话，当前会话保持在线——与时间线的排序一致，与送达顺序无关。
-    //     设备已超时离线时也不写标记：否则时间线会把那一段一直延长到 * 的时刻。
+    //   - 总是写离线标记（即使设备此刻已离线、甚至还没有状态行）：之后补到的、早于它
+    //     的打开在重放时会被它结束，只进历史，时间线也在它这里截止。
+    //   - 它能结束的会话有限制（见 services/sessions.ts）：已超过 IOS_IDLE_MINUTES 的
+    //     会话不会被它延长到 * 的时刻。
+    //   - 只有设备当前在线、且晚于当前会话打开时间时才把设备置为离线。与当前会话的
+    //     打开同一时刻时，按"同一时刻先关闭、再打开"，它关的是上一个会话。
     if (appId === UNCONDITIONAL_CLOSE_KEY) {
       if (findSameEvent.get(device.device_id, startedAt, UNCONDITIONAL_CLOSE_KEY, 1)) {
         return Response.json({ ok: true, duplicate: true });
@@ -182,12 +175,8 @@ export async function handleReport(req: Request): Promise<Response> {
         !!state && !!state.is_online && !(Number.isFinite(openedMs) && eventMs <= openedMs);
       try {
         db.transaction(() => {
-          setDeviceClosedAllAt.run(startedAt, device.device_id);
-          if (endsCurrent) {
-            insertMarker(UNCONDITIONAL_CLOSE_KEY);
-            setDeviceOffline.run(now, device.device_id);
-            setDeviceClosedAt.run(startedAt, device.device_id);
-          }
+          insertMarker(UNCONDITIONAL_CLOSE_KEY);
+          if (endsCurrent) setDeviceOffline.run(now, device.device_id);
         })();
       } catch (e: any) {
         console.error("[report] Offline update error:", e.message);
@@ -212,6 +201,14 @@ export async function handleReport(req: Request): Promise<Response> {
     const opener = target?.event;
     // 缺少 match_key 的旧数据：规则里按"匹配"处理，这里再按 app_id 核对一次
     if (!opener || (!opener.match_key && !sameApp(opener))) {
+      // 此刻对应不上：照样存下来。它自己的打开可能还在路上（关闭先送达），
+      // 打开补到时重放会和它配对，那次打开就只进历史、不会显示在线。
+      try {
+        insertMarker(matchKey);
+      } catch (e: any) {
+        console.error("[report] Offline update error:", e.message);
+        return retryableError();
+      }
       return Response.json({ ok: true, ignored: true });
     }
     const openerMs = new Date(opener.started_at).getTime();
@@ -226,10 +223,7 @@ export async function handleReport(req: Request): Promise<Response> {
     try {
       db.transaction(() => {
         insertMarker(matchKey);
-        if (isCurrentSession) {
-          if (state!.is_online) setDeviceOffline.run(now, device.device_id);
-          setDeviceClosedAt.run(startedAt, device.device_id);
-        }
+        if (isCurrentSession && state!.is_online) setDeviceOffline.run(now, device.device_id);
       })();
     } catch (e: any) {
       console.error("[report] Offline update error:", e.message);
@@ -308,10 +302,13 @@ export async function handleReport(req: Request): Promise<Response> {
       return Response.json({ ok: true, duplicate: true });
     }
     // 活动记录与设备状态放进同一事务，失败整体回滚并让快捷指令重试。
-    // 早于当前会话 / 最近一次关闭的"打开"只补进历史，不覆盖当前状态。
+    // 先写入这条打开，再把它前后的事件按共用规则重放（见上方第 3 条），
+    // 决定它是否覆盖当前状态。
+    let isStaleOpen = false;
+    let closedLater = false;
     try {
       db.transaction(() => {
-        insertIosEvent.run(
+        const inserted = insertIosEvent.run(
           device.device_id,
           device.device_name,
           device.platform,
@@ -323,13 +320,28 @@ export async function handleReport(req: Request): Promise<Response> {
           startedAt,
           matchKey
         );
-        if (!isStaleOpen) upsertDeviceState.run(...stateArgs);
+        const ownId = Number(inserted.lastInsertRowid);
+        const events = [
+          ...(getEventsBefore.all(device.device_id, startedAt, SESSION_LOOKBACK) as ActivityRecord[]).reverse(),
+          ...(getActivitiesFrom.all(device.device_id, startedAt, SESSION_LOOKBACK) as ActivityRecord[]),
+        ];
+        const sessions = new SessionTracker().feed(events);
+        for (const [event, session] of sessions) {
+          if (event.id === ownId) closedLater = session.closedAtMs !== null;
+        }
+        isStaleOpen = Number.isFinite(openedMs) && eventMs < openedMs;
+        if (!isStaleOpen) {
+          upsertDeviceState.run(...stateArgs);
+          if (closedLater) setDeviceOffline.run(new Date().toISOString(), device.device_id);
+        }
       })();
     } catch (e: any) {
       console.error("[report] iOS report error:", e.message);
       return retryableError();
     }
-    return Response.json(isStaleOpen ? { ok: true, stale: true } : { ok: true });
+    return Response.json(
+      isStaleOpen ? { ok: true, stale: true } : closedLater ? { ok: true, closed: true } : { ok: true }
+    );
   }
 
   // Insert activity — window_title is NEVER stored (privacy: empty string)
