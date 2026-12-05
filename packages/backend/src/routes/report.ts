@@ -10,6 +10,7 @@ import {
   hmacTitle,
   getDeviceState,
   findSameEvent,
+  getFirstOpenFrom,
   setDeviceOffline,
   db,
 } from "../db";
@@ -226,7 +227,13 @@ export async function handleReport(req: Request): Promise<Response> {
     }
 
     // 那次打开是不是设备的当前会话
-    const isCurrentSession = !!state && sameApp(state) && state.opened_at === opener.started_at;
+    // opened_at 为空（迁移也无法确认的旧状态）时，退回判断：这次打开就是设备最近一次打开
+    const isCurrentSession =
+      !!state &&
+      sameApp(state) &&
+      (state.opened_at
+        ? state.opened_at === opener.started_at
+        : !getFirstOpenFrom.get(device.device_id, opener.started_at, opener.id ?? -1));
 
     try {
       db.transaction(() => {

@@ -133,6 +133,23 @@ if (columnExists("device_states", "closed_all_at")) {
   db.run("UPDATE device_states SET closed_all_at = '' WHERE closed_all_at != ''");
 }
 
+// 回填 opened_at：更早的版本没有这一列，升级后为空，关闭事件就无法确认"关的是不是
+// 设备当前会话"，设备会一直显示在线。只回填能确认的情况：该设备最近一次打开
+// 就是状态里的这个应用（按 app_id 核对），取那次打开的时间。已有值的行不动。
+db.run(`
+  UPDATE device_states SET opened_at = (
+    SELECT a.started_at FROM activities a
+    WHERE a.device_id = device_states.device_id AND a.app_id != '__offline__'
+    ORDER BY a.started_at DESC, a.id DESC LIMIT 1
+  )
+  WHERE (opened_at IS NULL OR opened_at = '')
+    AND (
+      SELECT a.app_id FROM activities a
+      WHERE a.device_id = device_states.device_id AND a.app_id != '__offline__'
+      ORDER BY a.started_at DESC, a.id DESC LIMIT 1
+    ) = device_states.app_id
+`);
+
 // ── Health records table ──
 
 db.run(`

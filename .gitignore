@@ -3,6 +3,8 @@ node_modules/
 out/
 dist/
 *.db
+# 测试用的旧版本数据库（由历史版本代码生成，只含测试设备数据）
+!packages/backend/src/__fixtures__/*.db
 *.db-journal
 *.db-wal
 *.db-shm

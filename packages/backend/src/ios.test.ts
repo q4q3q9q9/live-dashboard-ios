@@ -809,6 +809,50 @@ describe("事件顺序与重试", () => {
     expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([["Books", 3, false]]);
   });
 
+  test("用 e332006 生成的真实旧库升级：关闭 Books 后设备离线，时长正确", async () => {
+    // __fixtures__/e332006-books-open.db：用 e332006 的代码上报一次 Books 打开后的数据库
+    // （activities 没有 match_key，device_states 没有 opened_at）。时间平移到 4 分钟前。
+    const { Database } = await import("bun:sqlite");
+    const { copyFileSync } = await import("node:fs");
+    const up = mkdtempSync(join(tmpdir(), "ld-e332006-"));
+    const dbFile = join(up, "u.db");
+    copyFileSync(join(import.meta.dir, "__fixtures__", "e332006-books-open.db"), dbFile);
+    const openAt = iso(4 * 60_000);
+    const raw = new Database(dbFile);
+    expect(raw.query("SELECT name FROM pragma_table_info('device_states') WHERE name = 'opened_at'").get()).toBeNull();
+    raw.run("UPDATE activities SET started_at = ?", [openAt]);
+    raw.run("UPDATE device_states SET last_seen_at = ?", [openAt]);
+    raw.close();
+
+    const env = { ...process.env, DB_PATH: dbFile, HASH_SECRET: "test-secret", DEVICE_TOKEN_1: "tok-u:dev-u:Dev u:ios" };
+    for (let i = 2; i <= 40; i++) delete (env as Record<string, string | undefined>)[`DEVICE_TOKEN_${i}`];
+    const file = join(up, "run.ts");
+    const src = import.meta.dir;
+    writeFileSync(file, `
+      const { handleReport } = await import(${JSON.stringify(join(src, "routes/report.ts"))});
+      const { handleCurrent } = await import(${JSON.stringify(join(src, "routes/current.ts"))});
+      const { handleTimeline } = await import(${JSON.stringify(join(src, "routes/timeline.ts"))});
+      const rep = async (b) => (await handleReport(new Request("http://l/api/report", {
+        method: "POST", headers: { authorization: "Bearer tok-u" }, body: JSON.stringify(b),
+      }))).json();
+      const mail = await rep({ app_id: "Mail", offline: true, timestamp: ${JSON.stringify(iso(4 * 60_000 - 1_000))} });
+      const books = await rep({ app_id: "Books", offline: true, timestamp: ${JSON.stringify(iso(60_000))} });
+      const cur = await handleCurrent("127.0.0.1").json();
+      const day = new Date().toISOString().slice(0, 10);
+      const tl = await handleTimeline(new URL("http://l/api/timeline?date=" + day + "&tz=0&device_id=dev-u")).json();
+      console.log(JSON.stringify({ mail, books, online: cur.devices[0].is_online,
+        segs: tl.segments.map((s) => [s.app_id, s.duration_minutes]) }));
+    `);
+    const r = Bun.spawnSync(["bun", file], { env, cwd: up });
+    rmSync(up, { recursive: true, force: true });
+    expect(r.exitCode).toBe(0);
+    const out = JSON.parse(r.stdout.toString().trim().split("\n").at(-1)!);
+    expect(out.mail.ignored).toBe(true);
+    expect(out.books.offline).toBe(true);
+    expect(out.online).toBe(0);
+    expect(out.segs).toEqual([["Books", 3]]);
+  });
+
   test("迟到的打开与它的关闭之间夹着很多对应不上的关闭：状态与时间线一致", async () => {
     // Books 2 分钟前打开、1 分钟前关闭；关闭先到，其间还有 25 条对应不上的 Mail 关闭
     expect((await report("an", { app_id: "Books", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
