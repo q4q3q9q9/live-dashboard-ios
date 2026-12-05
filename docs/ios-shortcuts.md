@@ -28,7 +28,7 @@ IOS_OFFLINE_GRACE_SECONDS=30
 ```
 
 > 仓库自带的 compose 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6`、`IOS_IDLE_MINUTES` 和 `IOS_MAX_SESSION_MINUTES`；
-> 如果用的是自己写的 compose，记得同样透传。官方镜像不包含本改动，需要用本仓库 `docker compose build`。
+> 如果用的是自己写的 compose，记得同样透传。镜像要用本 fork 的 `ghcr.io/q4q3q9q9/live-dashboard-ios:latest`，上游镜像 `ghcr.io/monika-dream/live-dashboard` 不包含 iOS 支持。
 
 ### iOS 设备的行为差异
 

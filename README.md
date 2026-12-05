@@ -45,7 +45,7 @@ docker run -d --name live-dashboard \
   -v dashboard_data:/data \
   -e HASH_SECRET=$SECRET \
   -e DEVICE_TOKEN_1=$TOKEN:my-pc:MyPC:windows \
-  ghcr.io/monika-dream/live-dashboard:latest
+  ghcr.io/q4q3q9q9/live-dashboard-ios:latest
 
 # 3. 打开 http://localhost:3000
 echo "Token: $TOKEN  ← Agent 配置用"
@@ -53,8 +53,9 @@ echo "Token: $TOKEN  ← Agent 配置用"
 
 详细部署说明（docker-compose、VPS + Nginx + HTTPS）见 [Wiki - 快速部署](https://github.com/Monika-Dream/live-dashboard/wiki/快速部署)。
 
-> ⚠️ **使用本 fork 的功能时**：上面的 `ghcr.io/monika-dream/live-dashboard` 是原项目镜像，**不包含**本 fork 的改动
-> （例如不认识 `ios` 平台，对应的 token 会被跳过）。请克隆本仓库后用 `docker compose build && docker compose up -d` 自行构建。
+> ⚠️ **本 fork 用自己的镜像** `ghcr.io/q4q3q9q9/live-dashboard-ios:latest`（`main` 每次更新自动构建）。
+> 不要用原项目镜像 `ghcr.io/monika-dream/live-dashboard`：它**不包含**本 fork 的改动（例如不认识 `ios` 平台，对应的 token 会被跳过）。
+> 用 compose 部署时以仓库里的 `docker-compose.example.yml` 为模板（已指向本 fork 镜像）；想从源码构建，用仓库根目录的 `docker-compose.yml`（`docker compose up -d --build`）。
 
 ## Agent 下载
 

@@ -7,7 +7,8 @@
 > 🍎 **本仓库是 fork**（上游：[Monika-Dream/live-dashboard](https://github.com/Monika-Dream/live-dashboard)），
 > 增加了 iOS / iPadOS 支持和若干修复，改动汇总见 README 的「本 Fork 的改动」。
 > **关键区别：上游镜像 `ghcr.io/monika-dream/live-dashboard` 不含本 fork 的改动**（不认识 `ios` 平台），
-> 部署本 fork 必须克隆本仓库后**自行构建镜像**（路径 A、B 已按此写）。本文件中标注「本 fork」的条目仅适用于本仓库。
+> 部署本 fork 必须用本 fork 的镜像 `ghcr.io/q4q3q9q9/live-dashboard-ios:latest`（`main` 每次更新自动构建），或克隆本仓库自行构建。
+> 本文件中标注「本 fork」的条目仅适用于本仓库。
 
 ## 你的任务
 
@@ -26,9 +27,6 @@
 ## 部署路径 A：docker run 快速起（本机试玩）
 
 ```bash
-# 本 fork：先在仓库根目录构建镜像（上游镜像不含本 fork 改动）
-docker build -t live-dashboard-ios .
-
 TOKEN=$(openssl rand -hex 16)
 SECRET=$(openssl rand -hex 32)
 
@@ -37,7 +35,7 @@ docker run -d --name live-dashboard \
   -v dashboard_data:/data \
   -e HASH_SECRET=$SECRET \
   -e DEVICE_TOKEN_1=$TOKEN:my-pc:我的电脑:windows \
-  live-dashboard-ios
+  ghcr.io/q4q3q9q9/live-dashboard-ios:latest
 
 echo "Token: $TOKEN   ← 把它填进 Agent 配置"
 ```
@@ -46,7 +44,7 @@ echo "Token: $TOKEN   ← 把它填进 Agent 配置"
 
 ## 部署路径 B：docker-compose（推荐，VPS 用这个）
 
-用仓库根目录的 `docker-compose.yml`，在同目录建 `.env`：
+复制仓库里的 `docker-compose.example.yml`（已指向本 fork 镜像）为 `docker-compose.yml`，在同目录建 `.env`：
 
 ```bash
 HASH_SECRET=<openssl rand -hex 32 的输出>
@@ -57,8 +55,14 @@ DISPLAY_NAME=你的名字
 ```
 
 ```bash
-docker compose up -d --build   # 本 fork：--build 用仓库源码构建，不要用 pull 拉上游镜像
+# 用预构建镜像（推荐）：以 docker-compose.example.yml 为模板，它已指向本 fork 镜像
+cp docker-compose.example.yml docker-compose.yml
+docker compose up -d
+# 以后更新：docker compose pull && docker compose up -d
 ```
+
+> 想从源码构建：直接用仓库根目录原有的 `docker-compose.yml`（`build: .`），执行 `docker compose up -d --build`。
+> 无论哪种，都**不要**把镜像换成上游的 `ghcr.io/monika-dream/live-dashboard`。
 
 > 本 fork 的 `docker-compose.yml` 已透传 `DEVICE_TOKEN_1` ~ `DEVICE_TOKEN_6`、`IOS_IDLE_MINUTES`、
 > `IOS_MAX_SESSION_MINUTES`、`IOS_MIN_SEGMENT_SECONDS`、`IOS_OFFLINE_GRACE_SECONDS`、`TRUSTED_IP_HEADER`。第 7 台及以上设备需按下面的提示自行加透传。
@@ -152,7 +156,7 @@ curl -s http://localhost:3000/api/current | grep is_online   # 对应设备 is_o
 | Windows agent 报 config.json not found | 看 exe 所在目录 | 直接双击 exe 会弹设置窗自动生成 config；如果是命令行启动，确保工作目录在 exe 旁（issue #8，新版已修） |
 | 时间轴日期错位（差 8 小时） | — | 前端自动带时区参数，无需配置；若自建客户端调 API，给 `/api/timeline` 传 `tz` 参数（分钟偏移，东八区 = `-480`） |
 | frp 内网穿透该穿哪个端口 | — | 3000（或用户自改的宿主机映射端口）（issue #38） |
-| iOS 的 token 不生效（`Loaded` 数量少了，或 iPhone 上报 401） | `docker logs` 看 `Loaded`；确认镜像来源 | 本 fork。用的是上游镜像或没 rebuild 的旧镜像，不认识 `ios`。用本仓库 `docker compose up -d --build` |
+| iOS 的 token 不生效（`Loaded` 数量少了，或 iPhone 上报 401） | `docker logs` 看 `Loaded`；确认镜像来源 | 本 fork。用的是上游镜像或旧镜像，不认识 `ios`。镜像换成 `ghcr.io/q4q3q9q9/live-dashboard-ios:latest` 后 `docker compose pull && docker compose up -d`（或从源码 `docker compose up -d --build`） |
 | iPhone 上报后面板仍显示离线 | 手动 curl `/api/report`，body 只放 `{"app_id":"测试"}` | 本 fork。curl 成功 → 快捷指令配错（URL、Bearer 头、JSON 字段名）；自动化要选「立即运行」，否则需手动确认才会执行 |
 | iOS 玩着游戏，面板却显示离线 | — | 本 fork，预期行为：iOS 没有心跳，超过 `IOS_IDLE_MINUTES`（默认 60）没有新事件就判离线。关掉 App 后时间线会按真实时长补齐（不超过 `IOS_MAX_SESSION_MINUTES`）。需要更长可调大该变量 |
 | iOS 上报的 `timestamp` 好像没生效 | 看手机时间是否准确 | 只接受与服务器时间相差 ±5 分钟内的 ISO 8601 字符串，超出或格式不对（如传了数字毫秒）时按服务器收到时间记录 |
