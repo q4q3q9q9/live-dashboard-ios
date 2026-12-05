@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai", "aj", "ak", "al"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -26,6 +26,7 @@ DEVICES.forEach((d, i) => {
 process.env[`DEVICE_TOKEN_${DEVICES.length + 1}`] = "tok-win:dev-win:PC:windows";
 process.env[`DEVICE_TOKEN_${DEVICES.length + 2}`] = "tok-win2:dev-win2:PC2:windows";
 process.env[`DEVICE_TOKEN_${DEVICES.length + 3}`] = "tok-win3:dev-win3:PC3:windows";
+process.env[`DEVICE_TOKEN_${DEVICES.length + 4}`] = "tok-win4:dev-win4:PC4:windows";
 
 let handleReport: (req: Request) => Promise<Response>;
 let handleCurrent: (ip: string) => Response;
@@ -102,7 +103,7 @@ async function timeline(device: string, date?: string, tz = 0) {
 function insertRaw(device: string, appId: string, startedAt: string) {
   dbmod.insertActivity.run(
     `dev-${device}`, `Dev ${device}`, "ios", appId, appId, "", "",
-    `raw:${crypto.randomUUID()}`, 0, startedAt
+    `raw:${crypto.randomUUID()}`, 0, startedAt, ""
   );
 }
 
@@ -718,6 +719,75 @@ describe("事件顺序与重试", () => {
       ["微信", 1, false],
       ["哔哩哔哩", 1, false],
     ]);
+  });
+
+  test("同一 App 上次已超时，这次的关闭先于打开送达：不显示在线，只记真实时长", async () => {
+    await report("al", { app_id: "Books", timestamp: iso(0) });
+    ageSession("al", 300); // 5 小时前打开、早已超时（测试中 MAX_SESSION=240）
+    // 今天 2 分钟前重开、1 分钟前关闭；关闭先到，此刻只能匹配到 5 小时前那次
+    expect((await report("al", { app_id: "Books", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    const open = await report("al", { app_id: "Books", timestamp: iso(2 * 60_000) });
+    expect(open.json.closed).toBe(true);
+    expect((await deviceState("al"))!.is_online).toBe(0);
+    const today = (await timeline("al")).at(-1)!;
+    expect([today.duration_minutes, today.ended_at === null]).toEqual([1, false]);
+  });
+
+  test("Windows：对应不上的关闭（返回 ignored）不会截断别的 App 的时长", async () => {
+    await report("win4", { app_id: "Maps", window_title: "a", timestamp: iso(3 * 60_000) });
+    const r = await report("win4", { app_id: "Mail", offline: true, timestamp: iso(3 * 60_000 - 1_000) });
+    expect(r.json.ignored).toBe(true);
+    await report("win4", { app_id: "Maps", window_title: "b", timestamp: iso(2 * 60_000) });
+    const segs = await timeline("win4");
+    expect(segs[0]!.app_id).toBe("Maps");
+    expect(segs[0]!.duration_minutes).toBe(1);
+  });
+
+  test("从过渡版本升级：closed_all_at 迁移成离线标记，且不出现在公开接口", async () => {
+    const { Database } = await import("bun:sqlite");
+    const up = mkdtempSync(join(tmpdir(), "ld-upgrade-"));
+    const env = {
+      ...process.env,
+      DB_PATH: join(up, "u.db"),
+      HASH_SECRET: "test-secret",
+      DEVICE_TOKEN_1: "tok-u:dev-u:Dev u:ios",
+    };
+    for (let i = 2; i <= 40; i++) delete (env as Record<string, string | undefined>)[`DEVICE_TOKEN_${i}`];
+    const run = (code: string) => {
+      const file = join(up, `s${crypto.randomUUID()}.ts`);
+      writeFileSync(file, code);
+      const r = Bun.spawnSync(["bun", file], { env, cwd: up });
+      expect(r.exitCode).toBe(0);
+      return r.stdout.toString();
+    };
+    const src = import.meta.dir;
+    run(`await import(${JSON.stringify(join(src, "db.ts"))});`); // 建表
+    // 模拟过渡版本：设备已离线时收到 1 分钟前的 *，只写了状态列
+    const raw = new Database(env.DB_PATH);
+    raw.run("ALTER TABLE device_states ADD COLUMN closed_all_at TEXT DEFAULT ''");
+    raw.run(
+      `INSERT INTO device_states (device_id, device_name, platform, app_id, app_name, window_title,
+        display_title, last_seen_at, extra, is_online, closed_all_at)
+       VALUES ('dev-u', 'Dev u', 'ios', '微信', '微信', '', '', ?, '{}', 0, ?)`,
+      [iso(3 * 60_000), iso(60_000)]
+    );
+    raw.close();
+    const out = run(`
+      const { handleCurrent } = await import(${JSON.stringify(join(src, "routes/current.ts"))});
+      const { handleReport } = await import(${JSON.stringify(join(src, "routes/report.ts"))});
+      const before = await handleCurrent("127.0.0.1").json();
+      const res = await handleReport(new Request("http://l/api/report", {
+        method: "POST", headers: { authorization: "Bearer tok-u" },
+        body: JSON.stringify({ app_id: "哔哩哔哩", timestamp: ${JSON.stringify(iso(90_000))} }),
+      }));
+      const after = await handleCurrent("127.0.0.1").json();
+      console.log(JSON.stringify({ before, report: await res.json(), after }));
+    `);
+    rmSync(up, { recursive: true, force: true });
+    const { before, report: rep, after } = JSON.parse(out.trim().split("\n").at(-1)!);
+    expect(JSON.stringify(before)).not.toContain("closed_all_at");
+    expect(rep.closed).toBe(true);
+    expect(after.devices.find((d: any) => d.device_id === "dev-u").is_online).toBe(0);
   });
 
   test("长会话的关闭比下一次打开晚一秒：A 结算到 B 打开的时刻，不按超时封顶", async () => {

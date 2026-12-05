@@ -112,6 +112,27 @@ if (!columnExists("activities", "match_key")) {
   db.run("ALTER TABLE activities ADD COLUMN match_key TEXT DEFAULT ''");
 }
 
+// device_states.closed_all_at — 分支上的过渡版本用过的列（无条件离线时间），已停用。
+// 那个版本在设备已离线时只写这一列、不写离线标记；现在改为按活动记录重放判断，
+// 所以把它迁移成一条 * 离线标记（已有同刻标记则跳过），再清空。
+// 列本身保留（SQLite 删列代价大），对外接口里显式剔除。
+if (columnExists("device_states", "closed_all_at")) {
+  db.run(`
+    INSERT INTO activities (device_id, device_name, platform, app_id, app_name, window_title,
+      display_title, title_hash, time_bucket, started_at, match_key)
+    SELECT s.device_id, s.device_name, s.platform, '__offline__', '', '', '',
+      'offline:migrated:' || s.device_id || ':' || s.closed_all_at, 0, s.closed_all_at, '*'
+    FROM device_states s
+    WHERE s.closed_all_at IS NOT NULL AND s.closed_all_at != ''
+      AND NOT EXISTS (
+        SELECT 1 FROM activities a
+        WHERE a.device_id = s.device_id AND a.started_at = s.closed_all_at
+          AND a.app_id = '__offline__' AND a.match_key = '*'
+      )
+  `);
+  db.run("UPDATE device_states SET closed_all_at = '' WHERE closed_all_at != ''");
+}
+
 // ── Health records table ──
 
 db.run(`
@@ -175,9 +196,11 @@ export function hmacTitle(title: string): string {
 }
 
 // Prepared statements
+// match_key 同样写入：关闭事件在重放时要核对"关的是不是这个应用"，
+// 缺少它的记录只能按旧行为宽松匹配（见 services/sessions.ts）。
 export const insertActivity = db.prepare(`
-  INSERT INTO activities (device_id, device_name, platform, app_id, app_name, window_title, display_title, title_hash, time_bucket, started_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  INSERT INTO activities (device_id, device_name, platform, app_id, app_name, window_title, display_title, title_hash, time_bucket, started_at, match_key)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   ON CONFLICT(device_id, app_id, title_hash, time_bucket) DO NOTHING
 `);
 

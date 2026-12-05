@@ -201,19 +201,33 @@ export async function handleReport(req: Request): Promise<Response> {
     const opener = target?.event;
     // 缺少 match_key 的旧数据：规则里按"匹配"处理，这里再按 app_id 核对一次
     if (!opener || (!opener.match_key && !sameApp(opener))) {
-      // 此刻对应不上：照样存下来。它自己的打开可能还在路上（关闭先送达），
-      // 打开补到时重放会和它配对，那次打开就只进历史、不会显示在线。
-      try {
-        insertMarker(matchKey);
-      } catch (e: any) {
-        console.error("[report] Offline update error:", e.message);
-        return retryableError();
+      // 此刻对应不上：iOS 照样存下来。它自己的打开可能还在路上（关闭先送达），
+      // 打开补到时重放会和它配对，那次打开就不会显示在线。
+      // 其他平台有心跳、不存在"打开晚到"，暂存只会让无关的标记截断别的会话。
+      if (device.platform === "ios") {
+        try {
+          insertMarker(matchKey);
+        } catch (e: any) {
+          console.error("[report] Offline update error:", e.message);
+          return retryableError();
+        }
       }
       return Response.json({ ok: true, ignored: true });
     }
     const openerMs = new Date(opener.started_at).getTime();
     if (eventMs - openerMs > IOS_MAX_SESSION_MS) {
-      // 超过会话上限：时间线反正按离线超时结算，标记没有意义
+      // 超过会话上限：不改设备状态。但标记照样存下（iOS）：它真正的打开可能
+      // 还在路上——上次用这个 App 已超时，这次重开的打开晚于关闭送达，回放时
+      // 关闭会和这次打开配对，而不是被当成上一次的超长会话丢掉。
+      // 时间线里若它最终配给了那次超长会话，仍按超时结算（timeline.ts）。
+      if (device.platform === "ios") {
+        try {
+          insertMarker(matchKey);
+        } catch (e: any) {
+          console.error("[report] Offline update error:", e.message);
+          return retryableError();
+        }
+      }
       return Response.json({ ok: true, ignored: true });
     }
 
@@ -281,6 +295,7 @@ export async function handleReport(req: Request): Promise<Response> {
     titleHash,
     timeBucket,
     startedAt,
+    matchKey,
   ] as const;
   const stateArgs = [
     device.device_id,
