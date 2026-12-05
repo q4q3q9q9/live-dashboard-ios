@@ -132,13 +132,22 @@ export function handleTimeline(url: URL): Response {
     let endMs = endedAt ? new Date(endedAt).getTime() : startMs;
     if (isNaN(endMs)) endMs = startMs;
 
+    // 显式关闭：结束于关闭与下一次打开中较早者
     const closedAtMs = sessions.get(a)?.closedAtMs ?? null;
-    if (closedAtMs !== null) {
-      // 显式关闭：结束于关闭与下一次打开中较早者，按真实时长计入（有上限）
-      if (!endedAt || closedAtMs < endMs) endMs = closedAtMs;
-      if (a.platform === "ios" && endMs - startMs > IOS_MAX_SESSION_MS) endMs = startMs + IOS_IDLE_MS;
+    if (closedAtMs !== null && (!endedAt || closedAtMs < endMs)) {
+      endMs = closedAtMs;
       endedAt = new Date(endMs).toISOString();
+    }
+
+    if (closedAtMs !== null && a.platform === "ios") {
+      // iOS 没有心跳，关闭事件是唯一的会话终点证据：按真实时长计入（有上限）
+      if (endMs - startMs > IOS_MAX_SESSION_MS) {
+        endMs = startMs + IOS_IDLE_MS;
+        endedAt = new Date(endMs).toISOString();
+      }
     } else {
+      // 其他平台有心跳：即使收到显式关闭，间隔超过阈值也说明中途已离开，
+      // 仍按心跳规则封顶（09:00 上报后再无心跳、09:45 才关闭，只记 1 分钟）。
       // If the gap to the next activity exceeds the threshold, the device was
       // offline in between. Cap this segment's end to 1 minute after its start
       // (approximate last heartbeat window) instead of spanning the full gap.

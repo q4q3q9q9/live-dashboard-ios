@@ -167,23 +167,33 @@ export async function handleReport(req: Request): Promise<Response> {
   if (body.offline === true) {
     const now = new Date().toISOString();
 
-    // 无条件离线（锁屏 / 睡眠专注模式）：只作用于设备当前、仍在线的会话
+    // 无条件离线（锁屏 / 睡眠专注模式）
+    //   - 它的事件时间总是记下来（closed_all_at）：即使设备此刻已经离线（App 已关闭、
+    //     或已超时），之后补到的、早于它的"打开"也只能进历史，不能让设备重新上线。
+    //   - 只有设备当前、仍在线、且晚于当前会话打开时间的会话才被它结束（写离线标记、
+    //     改状态）。与当前会话的打开同一时刻时，按"同一时刻先关闭、再打开"的约定，
+    //     它关的是上一个会话，当前会话保持在线——与时间线的排序一致，与送达顺序无关。
+    //     设备已超时离线时也不写标记：否则时间线会把那一段一直延长到 * 的时刻。
     if (appId === UNCONDITIONAL_CLOSE_KEY) {
-      if (!state || !state.is_online || (Number.isFinite(openedMs) && eventMs < openedMs)) {
-        return Response.json({ ok: true, ignored: true });
+      if (findSameEvent.get(device.device_id, startedAt, UNCONDITIONAL_CLOSE_KEY, 1)) {
+        return Response.json({ ok: true, duplicate: true });
       }
+      const endsCurrent =
+        !!state && !!state.is_online && !(Number.isFinite(openedMs) && eventMs <= openedMs);
       try {
         db.transaction(() => {
-          insertMarker(UNCONDITIONAL_CLOSE_KEY);
-          setDeviceOffline.run(now, device.device_id);
-          setDeviceClosedAt.run(startedAt, device.device_id);
           setDeviceClosedAllAt.run(startedAt, device.device_id);
+          if (endsCurrent) {
+            insertMarker(UNCONDITIONAL_CLOSE_KEY);
+            setDeviceOffline.run(now, device.device_id);
+            setDeviceClosedAt.run(startedAt, device.device_id);
+          }
         })();
       } catch (e: any) {
         console.error("[report] Offline update error:", e.message);
         return retryableError();
       }
-      return Response.json({ ok: true, offline: true });
+      return Response.json(endsCurrent ? { ok: true, offline: true } : { ok: true, ignored: true });
     }
 
     // 重试：同一时刻同一应用的关闭已记录

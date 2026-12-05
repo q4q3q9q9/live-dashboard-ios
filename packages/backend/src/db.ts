@@ -215,8 +215,10 @@ export const setDeviceClosedAt = db.prepare(`
   UPDATE device_states SET closed_at = ? WHERE device_id = ?
 `);
 
+// 只会往后推：迟到的旧 * 不能把更晚的无条件离线时间改小（ISO 字符串按字典序即时间序）
 export const setDeviceClosedAllAt = db.prepare(`
-  UPDATE device_states SET closed_all_at = ? WHERE device_id = ?
+  UPDATE device_states SET closed_all_at = ?1
+  WHERE device_id = ?2 AND (closed_all_at IS NULL OR closed_all_at = '' OR closed_all_at < ?1)
 `);
 
 export const upsertDeviceState = db.prepare(`

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac", "ad", "ae", "af", "ag", "ah", "ai"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -25,6 +25,7 @@ DEVICES.forEach((d, i) => {
 });
 process.env[`DEVICE_TOKEN_${DEVICES.length + 1}`] = "tok-win:dev-win:PC:windows";
 process.env[`DEVICE_TOKEN_${DEVICES.length + 2}`] = "tok-win2:dev-win2:PC2:windows";
+process.env[`DEVICE_TOKEN_${DEVICES.length + 3}`] = "tok-win3:dev-win3:PC3:windows";
 
 let handleReport: (req: Request) => Promise<Response>;
 let handleCurrent: (ip: string) => Response;
@@ -165,9 +166,11 @@ describe("iOS 会话", () => {
 
 describe("关闭事件匹配", () => {
   test("两个私密 App 间切换，前一个的迟到关闭被忽略", async () => {
-    await report("f", { app_id: "招商银行" });
-    await report("f", { app_id: "Bitwarden" });
-    const late = await report("f", { app_id: "招商银行", offline: true });
+    // 显式时间戳：不带时间戳时两次请求可能落在同一毫秒，测试会随机失败。
+    // 关闭比 Bitwarden 打开晚 20 秒，超出切换容差（IOS_SWITCH_JITTER_MS），应被忽略
+    await report("f", { app_id: "招商银行", timestamp: iso(60_000) });
+    await report("f", { app_id: "Bitwarden", timestamp: iso(40_000) });
+    const late = await report("f", { app_id: "招商银行", offline: true, timestamp: iso(20_000) });
     expect(late.json.ignored).toBe(true);
     expect((await deviceState("f"))!.is_online).toBe(1);
     const own = await report("f", { app_id: "Bitwarden", offline: true });
@@ -192,7 +195,8 @@ describe("关闭事件匹配", () => {
   });
 
   test("app_id 为 * 时无条件离线", async () => {
-    await report("i", { app_id: "原神" });
+    // 打开明确早于 *：同一毫秒时按"先关闭、再打开"，* 不结束这次会话
+    await report("i", { app_id: "原神", timestamp: iso(1_000) });
     const r = await report("i", { app_id: "*", offline: true });
     expect(r.json.offline).toBe(true);
     expect((await deviceState("i"))!.is_online).toBe(0);
@@ -259,7 +263,12 @@ describe("长会话（超过离线超时）", () => {
   });
 
   test("已显式关闭过的会话，重复关闭被忽略", async () => {
-    const again = await report("l", { app_id: "原神", offline: true });
+    // 晚于上一次关闭（不带时间戳可能与上一条同一毫秒，被识别成重试 duplicate）
+    const again = await report("l", {
+      app_id: "原神",
+      offline: true,
+      timestamp: new Date(Date.now() + 1_000).toISOString(),
+    });
     expect(again.json.ignored).toBe(true);
   });
 
@@ -640,6 +649,46 @@ describe("事件顺序与重试", () => {
     expect(day1[0]!.duration_minutes).toBe(10);
     // B 没有关闭：按超时（测试中 IDLE=30）结算，次日部分约 30 分钟
     expect(day2.map((s) => [s.app_id, s.duration_minutes])).toEqual([["哔哩哔哩", 30]]);
+  });
+
+  test("Windows 心跳中断后才收到显式关闭：仍按心跳规则只记 1 分钟", async () => {
+    await report("win3", { app_id: "Maps", timestamp: iso(4 * 60_000) });
+    await report("win3", { app_id: "Maps", offline: true, timestamp: iso(60_000) });
+    const segs = await timeline("win3");
+    expect(segs.map((s) => [s.app_id, s.duration_minutes])).toEqual([["Maps", 1]]);
+  });
+
+  test("无条件离线（*）与打开同一时刻：先关闭再打开，状态与时间线一致（与送达顺序无关）", async () => {
+    for (const [dev, openFirst] of [["ag", true], ["ah", false]] as const) {
+      const t = new Date(Date.now() - 2 * 60_000).toISOString().replace(/\.\d{3}Z$/, ".000Z");
+      await report(dev, { app_id: "微信", timestamp: iso(4 * 60_000) });
+      const open = () => report(dev, { app_id: "哔哩哔哩", timestamp: t });
+      const all = () => report(dev, { app_id: "*", offline: true, timestamp: t });
+      if (openFirst) {
+        await open();
+        await all();
+      } else {
+        await all();
+        await open();
+      }
+      const state = await deviceState(dev);
+      expect([state!.app_id, state!.is_online]).toEqual(["哔哩哔哩", 1]);
+      const segs = await timeline(dev);
+      expect(segs.map((s) => [s.app_id, s.ended_at === null])).toEqual([
+        ["微信", false],
+        ["哔哩哔哩", true],
+      ]);
+    }
+  });
+
+  test("设备已离线时的无条件离线（*）也要记下，拦住之后迟到的旧打开", async () => {
+    await report("ai", { app_id: "微信", timestamp: iso(4 * 60_000) });
+    await report("ai", { app_id: "微信", offline: true, timestamp: iso(3 * 60_000) });
+    expect((await report("ai", { app_id: "*", offline: true, timestamp: iso(60_000) })).json.ignored).toBe(true);
+    const late = await report("ai", { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
+    expect(late.json.stale).toBe(true);
+    const state = await deviceState("ai");
+    expect([state!.app_id, state!.is_online]).toEqual(["微信", 0]);
   });
 
   test("长会话的关闭比下一次打开晚一秒：A 结算到 B 打开的时刻，不按超时封顶", async () => {
