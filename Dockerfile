@@ -1,5 +1,7 @@
 # Stage 1: Build frontend
-FROM oven/bun:1-alpine AS frontend-build
+# 前端产物是纯静态文件、与 CPU 架构无关：固定在构建机原生架构上只构建一次，
+# 多架构构建（amd64 + arm64）时不必在 QEMU 模拟下再跑一遍 Next.js 构建
+FROM --platform=$BUILDPLATFORM oven/bun:1-alpine AS frontend-build
 WORKDIR /build
 COPY packages/frontend/package.json packages/frontend/bun.lock* ./
 RUN bun install --frozen-lockfile
