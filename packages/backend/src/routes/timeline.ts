@@ -75,6 +75,23 @@ export function handleTimeline(url: URL): Response {
 
   activities = activities.filter((activity) => isConfiguredDeviceId(activity.device_id));
 
+  // 离线标记只能给"同一个 App 的那次打开"封口。关闭事件在写入时对应的是当时
+  // 最近的打开，但之后可能补进一条时间更早的别的 App 的打开（切换 App 时
+  // "关 A"的时间戳比"开 B"晚一秒、且先送达）。按时间排序后，A 的标记落在 B
+  // 之后，若照样当作 B 的结束，B 只剩一两秒、再被宽容度吸收掉。
+  // 这类标记丢弃即可：A 那一段已经由 B 的打开结束了。
+  // 无条件离线（*）以及缺少 match_key 的旧数据保持原样。
+  const lastOpenByDevice = new Map<string, ActivityRecord>();
+  activities = activities.filter((a) => {
+    if (!isOfflineMarker(a.app_id)) {
+      lastOpenByDevice.set(a.device_id, a);
+      return true;
+    }
+    const open = lastOpenByDevice.get(a.device_id);
+    if (!open || !a.match_key || a.match_key === "*" || !open.match_key) return true;
+    return a.match_key === open.match_key;
+  });
+
   // Build timeline segments with duration
   // Gap threshold: if time between two consecutive activities exceeds this,
   // the device was likely offline (sleep/shutdown). Agent heartbeats every 60s,

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const dir = mkdtempSync(join(tmpdir(), "ld-ios-test-"));
-const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa"];
+const DEVICES = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "aa", "ab", "ac"];
 
 // 自定义映射放在数据库同目录（模拟 Docker 的 /data 卷），不设 CUSTOM_MAPPINGS_FILE
 writeFileSync(
@@ -500,6 +500,20 @@ describe("私密应用：历史数据与真实 bundle id", () => {
     expect(left.n).toBe(0);
   });
 
+  test("启动清理遇到唯一索引冲突时不报错，且不留原始 ID", async () => {
+    const ins = `INSERT INTO activities (device_id, device_name, platform, app_id, app_name,
+      window_title, display_title, title_hash, time_bucket, started_at)
+      VALUES ('dev-scrub', 'S', 'android', ?, ?, '', '', 'same-hash', 42, ?)`;
+    dbmod.db.run(ins, ["private", "私密应用", iso(min(3))]);
+    dbmod.db.run(ins, ["com.x8bit.bitwarden", "Bitwarden", iso(min(3))]);
+    const { scrubPrivateAppIds } = await import("./services/scrub-private");
+    expect(() => scrubPrivateAppIds()).not.toThrow();
+    const rows = dbmod.db
+      .query("SELECT app_id FROM activities WHERE device_id = 'dev-scrub'")
+      .all() as { app_id: string }[];
+    expect(rows.map((r) => r.app_id)).toEqual(["private"]);
+  });
+
   test("App Store 核实过的真实 bundle id 全部匿名", async () => {
     const { KNOWN_SECRET_BUNDLE_IDS } = await import("./services/privacy-tiers");
     for (const id of KNOWN_SECRET_BUNDLE_IDS) {
@@ -552,5 +566,27 @@ describe("事件顺序与重试", () => {
     expect([dev!.app_id, dev!.is_online]).toEqual(["Safari", 1]); // 当前状态不受影响
     const maps = (await timeline("aa")).find((s) => s.app_id === "Maps")!;
     expect(maps.duration_minutes).toBe(94); // 不是默认的 30（测试中 IDLE=30）
+  });
+
+  test("切换 App 时「关 A」比「开 B」晚一秒：B 保持在线、时长不丢（先到后到都一样）", async () => {
+    for (const [dev, closeFirst] of [["ab", true], ["ac", false]] as const) {
+      await report(dev, { app_id: "微信", timestamp: iso(4 * 60_000) });
+      const openB = () => report(dev, { app_id: "哔哩哔哩", timestamp: iso(2 * 60_000) });
+      const closeA = () => report(dev, { app_id: "微信", offline: true, timestamp: iso(2 * 60_000 - 1_000) });
+      if (closeFirst) {
+        await closeA();
+        expect((await openB()).json.stale).toBeUndefined();
+      } else {
+        await openB();
+        await closeA();
+      }
+      const state = await deviceState(dev);
+      expect([state!.app_id, state!.is_online]).toEqual(["哔哩哔哩", 1]);
+      const segs = await timeline(dev);
+      expect(segs.map((s) => [s.app_id, s.duration_minutes, s.ended_at === null])).toEqual([
+        ["微信", 2, false],
+        ["哔哩哔哩", 2, true],
+      ]);
+    }
   });
 });

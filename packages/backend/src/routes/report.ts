@@ -118,17 +118,18 @@ export async function handleReport(req: Request): Promise<Response> {
   // 2. 关闭事件关的是"它之前最近的那一次打开"：找到它、且是同一个应用，就在历史里
   //    给那次会话封口；只有那次会话正是设备当前会话时，才改设备状态。
   //    → 迟到的关闭（下一个 App 已经打开）也能把上一段的真实时长补回来。
-  // 3. 设备记录最近一次打开 / 关闭的事件时间（opened_at / closed_at）。早于其中
-  //    任一个的"打开"属于已结束的会话：只补进历史，不改状态（不会让关掉的 App 复活）。
+  // 3. 设备记录最近一次打开 / 关闭的事件时间（opened_at / closed_at）。早于当前会话
+  //    打开时间的"打开"属于已结束的会话：只补进历史，不改状态。
+  //    早于最近一次关闭的"打开"，只有和被关闭的是同一个 App 时才算旧事件（关闭后
+  //    重试旧的打开请求，不能让关掉的 App 复活）。换成别的 App 时不能这么判：切换
+  //    App 时两条自动化几乎同时触发，"关 A"的时间戳可能比"开 B"晚一秒且先送达，
+  //    那样 B 会被当成旧事件，设备卡在离线、B 的时长整段丢失。
   // 4. 同一时刻、同一应用、同类的事件已存在 → 重试，幂等返回。
   const eventMs = new Date(startedAt).getTime();
   const state = getDeviceState.get(device.device_id) as DeviceState | null;
   const toMs = (iso?: string) => (iso ? new Date(iso).getTime() : NaN);
   const openedMs = toMs(state?.opened_at);
   const closedMs = toMs(state?.closed_at);
-  const isStaleOpen =
-    (Number.isFinite(openedMs) && eventMs < openedMs) ||
-    (Number.isFinite(closedMs) && eventMs < closedMs);
 
   /** 某条历史事件 / 设备状态是否就是这个应用（match_key 优先；旧数据退回比较 app_id） */
   const sameApp = (rec: { match_key?: string; app_id: string } | null | undefined): boolean => {
@@ -136,6 +137,10 @@ export async function handleReport(req: Request): Promise<Response> {
     if (rec.match_key) return rec.match_key === matchKey;
     return effectiveAppId !== "private" && rec.app_id.toLowerCase() === effectiveAppId.toLowerCase();
   };
+
+  const isStaleOpen =
+    (Number.isFinite(openedMs) && eventMs < openedMs) ||
+    (Number.isFinite(closedMs) && eventMs < closedMs && sameApp(state));
 
   const insertMarker = (key: string) =>
     insertIosEvent.run(

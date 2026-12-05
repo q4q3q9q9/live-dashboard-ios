@@ -28,14 +28,24 @@ export function scrubPrivateAppIds(): { activities: number; deviceStates: number
          WHERE app_id NOT IN (?, ?)`
       )
       .all(SECRET_APP_ID, OFFLINE_MARKER_APP_ID) as AppKey[];
+    // OR IGNORE：activities 有唯一索引 (device_id, app_id, title_hash, time_bucket)。
+    // 同一设备、同一 10 秒窗口里若已有一条标题哈希相同的 private 记录，直接改写会
+    // 违反约束、让启动失败。这种行与已有记录重复，改写不了的直接删掉——
+    // 不能留着原始 ID。
     const update = db.prepare(
-      `UPDATE ${table} SET app_id = ?, app_name = ?, display_title = ''
+      `UPDATE OR IGNORE ${table} SET app_id = ?, app_name = ?, display_title = ''
        WHERE platform = ? AND app_id = ? AND app_name = ?`
     );
-    for (const row of rows) {
-      if (resolveAppMeta(row.app_id, row.platform, row.app_name).appName !== SECRET_APP_NAME) continue;
-      result[key] += update.run(SECRET_APP_ID, SECRET_APP_NAME, row.platform, row.app_id, row.app_name).changes;
-    }
+    const removeLeftover = db.prepare(
+      `DELETE FROM ${table} WHERE platform = ? AND app_id = ? AND app_name = ?`
+    );
+    db.transaction(() => {
+      for (const row of rows) {
+        if (resolveAppMeta(row.app_id, row.platform, row.app_name).appName !== SECRET_APP_NAME) continue;
+        result[key] += update.run(SECRET_APP_ID, SECRET_APP_NAME, row.platform, row.app_id, row.app_name).changes;
+        result[key] += removeLeftover.run(row.platform, row.app_id, row.app_name).changes;
+      }
+    })();
   }
   return result;
 }
